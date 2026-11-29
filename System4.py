@@ -268,8 +268,8 @@ ENV_INDEX_MAX_ATR_PCT = "INDEX_MAX_ATR_PCT"
 ENV_OPT_MAX_ATR_PCT = "OPT_MAX_ATR_PCT"
 ABSOLUTE_MIN_ATR = 0.01
 
-HARD_STOP_ATR_MULT = 1.5
-HARD_STOP_RUNNER_TRIGGER_R = 3.0        # Tighten trailing hard stop once peak R >= this level (0 = off)
+HARD_STOP_ATR_MULT = 3.5
+HARD_STOP_RUNNER_TRIGGER_R = 4.0        # Tighten trailing hard stop once peak R >= this level (0 = off)
 HARD_STOP_RUNNER_ATR_MULT = 1.0         # Tighter trailing hard stop in ATR for runners
 SOFT_STOP_ATR_MULT = 1.0
 SOFT_STOP_OPPOSING_SCORE = 4
