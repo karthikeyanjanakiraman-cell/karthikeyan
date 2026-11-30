@@ -168,7 +168,7 @@ IST = timezone(timedelta(hours=IST_OFFSET_HOURS, minutes=IST_OFFSET_MINUTES))
 SESSION_OPEN_MIN = 9 * 60 + 15
 SESSION_CLOSE_MIN = 15 * 60 + 30
 LAST_NEW_ANCHOR_MIN = 15 * 60 + 15
-CANDLE_TF_MIN = 75                      # Engine candle timeframe in minutes (overridden per mode by MODE_PROFILES; CLI --candle-tf)
+CANDLE_TF_MIN =  5                     # Engine candle timeframe in minutes (overridden per mode by MODE_PROFILES; CLI --candle-tf)
 ENV_CANDLE_TF_MIN = "CANDLE_TF_MIN"
 ANCHOR_OPEN_WARMUP_BARS = 5
 DEFAULT_SNAPSHOT_TIME = "15:30"
