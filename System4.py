@@ -213,7 +213,7 @@ POPUP_MAX_PULLBACK_FROM_PEAK_R = 0.5    # Anti-drop guard: skip Pure 1st-Time po
 PURE_1ST_TIME_CURRENT_ITER_ONLY = False
 
 # --- 0.3B-2 PURE 1ST-TIME POPUPS: FIRST ANCHORS AND RE-ANCHORS ---
-PURE_ANCHOR_LOOKBACK_MIN = 15       # Strict window for FIRST anchors: Anchor column within the last N minutes of the run (fresh early entries). 0 = use full iteration lookback window
+PURE_ANCHOR_LOOKBACK_MIN = 400       # Strict window for FIRST anchors: Anchor column within the last N minutes of the run (fresh early entries). 0 = use full iteration lookback window
 PURE_REANCHOR_ANY_TIME = False      # Re-anchors obey the same freshness window so stale old setups do not pop up after the move
 PURE_ANCHOR_IGNORE_GAP = False      # Enforce MAX_TIMESTAMP_GAP_MINUTES on Pure 1st-Time popups so stale post-move anchors are excluded
 PURE_ANCHOR_REQUIRE_GRID = False    # False: never reject an all-zero ATR/BB grid (momentum fades long before a setup stops holding). True = apply POPUP_REQUIRE_NON_ZERO_GRID to both
