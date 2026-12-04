@@ -5,9 +5,9 @@ Strict Institutional Volatility Tracker (Upstox) - System 4.0 (Early-Inception +
   Catches breakouts at ignition instead of climax tops, with anti-exhaustion guards & tight freshness anti-chase caps.
 + High-Conviction Anti-Chop & True-Trend Gate + 5R+ Runner Stepped SL / Profit-Lock Engine (1-to-1 with Displayed SL Column):
   - 3-Engine Option Confirmation: Black-Scholes |Delta| + Volume + Open Interest (OI) across all 6 indicators (BB, BB>KC, MACD, OBV, ADX, +DI/-DI -> 0/1/2/3 each, Score /18).
-  - Anti-Choppy / True-Trend Discipline: Choppiness Index (CHOP <= 56 Intraday / 58 Swing) + Kaufman Efficiency Ratio (ER >= 0.35 / 0.30) + EMA8/21/50 stack + ADX/DI dominance + 15m ORB + Session VWAP + Underlying Spot Confirmation + Institutional Volume & OI Long-Buildup (blocks OI unwinding traps).
+  - Anti-Choppy / True-Trend Discipline: Choppiness Index (CHOP <= 51.5 Intraday / 52.5 Swing, Spot <= 52 / 53) + Kaufman Efficiency Ratio (ER >= 0.36 / 0.34) + Linear Regression R^2 (>= 0.58 Inst / 0.55 Spot) + EMA8/21/50 stack (<= 3.6 ATR stretch) + ADX/DI dominance + Momentum Sweep & Anchor Body Conviction (>= 42%) + Causal 3x-HTF Slope Alignment + 15m ORB + Session VWAP + Underlying Spot Confirmation + Institutional Volume & OI Long-Buildup (blocks OI unwinding & writer short buildup traps).
   - Initial 1.25 ATR candle-close SL (4:1 initial reward:risk, anchor-based 2.50 ATR disaster cap); zero tight trailing before +6.0R so early entries ride Wave-1/Wave-2 cleanly past 5R.
-  - Multi-step SL-M Profit Lock (+2.25R -> +0.50R breakeven shield, +5.75R -> +5.00R guaranteed 5R lock, +8.00R -> +6.50R, +11.00R -> +9.00R, +14.50R -> +12.00R).
+  - Multi-step SL-M Profit Lock (+1.85R -> +0.40R early breakeven shield, +5.50R -> +4.75R guaranteed lock, +8.00R -> +6.50R, +11.00R -> +9.00R, +14.50R -> +12.00R).
   - Runner-gated Option |Delta| trail computed on raw un-shrunk Δ-ATR (armed only at +6.0R+ or deep-ITM saturation, never cutting below 5R).
   - Anti-Chase Option Cap (<= 35% from session open) + 15-min Opening Range Warmup (09:15-09:30) blocking opening-noise fakeouts without starving real trend days.
 + Positive-Momentum Sync(3/3) & Sync(2/3) + Zero-Empty-Email + Live-Health Still-Holding Pipeline:
@@ -269,31 +269,52 @@ OPTION_MAX_ENTRY_BAR_ATR = 2.8          # Anti-exhaustion guard: skip entering o
 OPTION_MAX_PRE_BREAKOUT_RUN_ATR = 3.2   # Anti-chase guard: skip entering if option already jumped > 3.2x ATR above its 4-bar base before trigger
 ENABLE_HIGH_CONVICTION_REGIME_GATE = True  # 6-Pillar institutional trend stack + Donchian breakout + candle conviction + ADX strength gate
 REGIME_ADX_MIN_INTRADAY = 21.5          # Minimum ADX trend strength in Intraday modes (blocks flat chop & weak whipsaw bounces)
-REGIME_ADX_MIN_SWING = 20.5             # Minimum ADX trend strength in Swing modes (blocks multi-day chop & weak whipsaw bounces)
+REGIME_ADX_MIN_SWING = 18.5             # Minimum ADX trend strength in Swing modes (early trend ignition while blocking multi-day chop)
 REGIME_DONCHIAN_BARS_INTRADAY = 10      # Structural breakout box length (bars) in Intraday
 REGIME_DONCHIAN_BARS_SWING = 10         # Structural breakout box length (bars) in Swing
 REGIME_MIN_CLV = 0.62                   # Minimum Candle Close Location Value (closes in upper 38% for BULL / lower 38% for BEAR — kills spike-fade wicks)
-REGIME_MAX_EMA21_STRETCH_ATR = 4.5      # Anti-stretch cap above EMA21 (blocks parabolic blowoffs while allowing genuine post-ORB breakouts from quiet base ATR)
-REGIME_CHOP_PERIOD = 14                 # Choppiness Index lookback bars (>61.8 = pure chop, <56 = true directional trend)
+REGIME_MAX_EMA21_STRETCH_ATR = 3.6      # Anti-stretch cap above EMA21 (blocks parabolic blowoffs while capturing clean post-ORB & swing trends)
+REGIME_CHOP_PERIOD = 14                 # Choppiness Index lookback bars (>61.8 = pure chop, <51.5 = crisp directional trend)
 REGIME_ER_PERIOD = 10                   # Kaufman Efficiency Ratio lookback bars (0 = pure whipsaw chop, 1 = clean straight trend)
-REGIME_R2_PERIOD = 10                   # Rolling Linear Regression R^2 lookback bars (separates smooth institutional trends >=0.56 from 1-bar spike traps & whipsaws <0.45)
-REGIME_MAX_CHOP_INTRADAY = 53.5         # Maximum allowed Choppiness Index for Intraday entries (blocks sideways/whipsaw chop)
-REGIME_MAX_CHOP_SWING = 54.0            # Maximum allowed Choppiness Index for Swing entries (blocks multi-day sideways chop)
+REGIME_R2_PERIOD = 10                   # Rolling Linear Regression R^2 lookback bars (separates smooth institutional trends >=0.58 from 1-bar spike traps & whipsaws)
+REGIME_MAX_CHOP_INTRADAY = 51.5         # Maximum allowed Choppiness Index for Intraday entries (blocks sideways/whipsaw chop)
+REGIME_MAX_CHOP_SWING = 52.5            # Maximum allowed Choppiness Index for Swing entries (blocks multi-day sideways chop)
 REGIME_MIN_ER_INTRADAY = 0.36           # Minimum Kaufman Efficiency Ratio for Intraday entries (requires smooth directional impulse)
 REGIME_MIN_ER_SWING = 0.34              # Minimum Kaufman Efficiency Ratio for Swing entries
-REGIME_MIN_R2_INTRADAY = 0.56           # Minimum Linear Regression R^2 for Intraday entries (kills 1-bar spike traps & erratic whipsaws)
-REGIME_MIN_R2_SWING = 0.56              # Minimum Linear Regression R^2 for Swing entries
+REGIME_MIN_R2_INTRADAY = 0.58           # Minimum Linear Regression R^2 for Intraday entries (kills 1-bar spike traps & erratic whipsaws)
+REGIME_MIN_R2_SWING = 0.58              # Minimum Linear Regression R^2 for Swing entries
 REGIME_MIN_BODY_EFF = 0.44              # Minimum 4-bar avg candle body-to-range ratio in non-ultra-smooth trends (kills wide-wick chaotic chop candles)
 REGIME_MIN_BODY_EFF_SMOOTH = 0.28       # Relaxed body efficiency floor ONLY when CHOP<=46, ER>=0.52, R^2>=0.72 (captures smooth institutional grinds)
 REGIME_MAX_SPIKE_DOM_RATIO = 0.56       # Anti-Single-Bar-Spike Dominance: reject when 1 outlier bar accounts for >56% of the entire 8-bar net move
 HTF_MAX_CHOP_INTRADAY = 58.0            # Causal 3x Higher-Timeframe (15m for 5m intraday) max Choppiness Index
 HTF_MAX_CHOP_SWING = 58.0               # Causal 3x Higher-Timeframe (45m for 15m swing) max Choppiness Index
-SPOT_MAX_CHOP_INTRADAY = 55.0           # Underlying Spot max Choppiness Index for Intraday option entries
-SPOT_MAX_CHOP_SWING = 56.0              # Underlying Spot max Choppiness Index for Swing option entries
+SPOT_MAX_CHOP_INTRADAY = 52.0           # Underlying Spot max Choppiness Index for Intraday option entries
+SPOT_MAX_CHOP_SWING = 53.0              # Underlying Spot max Choppiness Index for Swing option entries
 SPOT_MIN_ER_INTRADAY = 0.32             # Underlying Spot min Efficiency Ratio for Intraday option entries
 SPOT_MIN_ER_SWING = 0.30                # Underlying Spot min Efficiency Ratio for Swing option entries
-SPOT_MIN_R2_INTRADAY = 0.52             # Underlying Spot min Linear Regression R^2 (kills IV-spike-on-choppy-spot traps)
-SPOT_MIN_R2_SWING = 0.52                # Underlying Spot min Linear Regression R^2 in Swing
+SPOT_MIN_R2_INTRADAY = 0.55             # Underlying Spot min Linear Regression R^2 (kills IV-spike-on-choppy-spot traps)
+SPOT_MIN_R2_SWING = 0.55                # Underlying Spot min Linear Regression R^2 in Swing
+SWING_OPTION_SKIP_EMA50 = False         # Skip EMA21<EMA50 macro check on theta-decaying option premium/signal (keep on Spot & Cash Equity)
+OI_ROLLING_UNWIND_BARS = 0              # Multi-session rolling N-bar OI unwind check (0 = off; >0 blocks OI draining over last N bars)
+SPOT_MIN_3BAR_MOVE_PCT_INTRADAY = 0.0   # Min underlying spot 3-bar directional move % in Intraday (kills IV spikes on flat spot)
+SPOT_MIN_3BAR_MOVE_PCT_SWING = 0.0      # Min underlying spot 3-bar directional move % in Swing
+SPOT_MIN_CLV = 0.0                      # Min Spot entry candle Close Location Value (kills upper-wick ORH stop-hunts)
+REGIME_MAX_5BAR_RUN_ATR = 0.0           # Anti-parabolic 5-bar climax cap in ATR (blocks buying top tick right before drop below anchor)
+ENABLE_MOMENTUM_SWEEP_GATE = True       # Require entry candle to sweep prior bar high (BULL) / low (BEAR) for immediate upscale momentum
+REGIME_ENTRY_MIN_BODY_RATIO = 0.42      # Min body-to-range ratio on the entry bar itself (blocks weak stalling candles at anchor -> huge post-anchor upscale)
+REGIME_SUPPORT_PROXIMITY_ATR = 0.0      # Max distance of entry candle low above rising EMA8 support in ATR (blocks mid-air chasing)
+CASH_MAX_EMA21_STRETCH_ATR = 0.0        # Dedicated Cash Equity max stretch from EMA21 in ATR (0 = use REGIME_MAX_EMA21_STRETCH_ATR)
+SMOOTH_IGN_MAX_CHOP = 51.0              # Lock 3 smooth institutional trend ignition CHOP ceiling (Intraday)
+SMOOTH_IGN_MIN_ER = 0.40                # Lock 3 smooth institutional trend ignition ER floor (Intraday)
+SMOOTH_IGN_MIN_R2 = 0.62                # Lock 3 smooth institutional trend ignition R^2 floor (Intraday)
+SWING_SMOOTH_IGN_MAX_CHOP = 51.0        # Lock 3 smooth institutional trend ignition CHOP ceiling (Swing)
+SWING_SMOOTH_IGN_MIN_ER = 0.40          # Lock 3 smooth institutional trend ignition ER floor (Swing)
+SWING_SMOOTH_IGN_MIN_R2 = 0.62          # Lock 3 smooth institutional trend ignition R^2 floor (Swing)
+HTF_USE_SLOPE_FALLBACK = True           # Allow causal 3x-HTF early breakout when hc>he5 and he5 rising even before he5 crosses he13
+ENABLE_SQUEEZE_LAUNCH_RELAX = False     # Detect tight volatility compression->expansion (BB inside KC in prior 5 bars) as premier no-drop launch
+FAST_FAIL_BARS = 0                      # Immediate post-anchor breakout-failure micro-stop window (bars after anchor; 0 = off)
+FAST_FAIL_MIN_PEAK_R = 0.50             # Fast-Fail only fires if trade never reached this +R peak
+FAST_FAIL_CUT_R = 0.85                  # Fast-Fail cuts failed fakeout early if close <= -FAST_FAIL_CUT_R and breaks anchor bar low/high
 
 # --- 0.7 BASE ATR, TRAILING STOPS, PROFIT RATCHET & TARGET/SL ---
 ATR_BASIS_PERIOD = 14
@@ -319,7 +340,7 @@ ABSOLUTE_MIN_ATR = 0.01
 
 # --- 5R+ RUNNER STEPPED SL & PROFIT-LOCK ENGINE (1-to-1 WITH DISPLAYED SL COLUMN) ---
 # Rule 1: Crisp 1.25 ATR initial SL (4:1 initial Reward:Risk to 5R T1); wide 2.25 ATR runner trail activates ONLY at +6.0R so Wave-1->Wave-2 runners NEVER get chopped below 5R!
-# Rule 2: Multi-step SL-M Profit Lock (+2.25R -> +0.50R breakeven shield, +5.75R -> +5.00R guaranteed 5R lock, +8.00R -> +6.50R, +11.00R -> +9.00R, +14.50R -> +12.00R)
+# Rule 2: Multi-step SL-M Profit Lock (+1.85R -> +0.40R early breakeven shield, +5.50R -> +4.75R guaranteed lock, +8.00R -> +6.50R, +11.00R -> +9.00R, +14.50R -> +12.00R)
 TRAILING_SL_ATR_MULT = 2.25             # Rule 1: wide post-5R trend-ride trailing stop distance behind peak once armed
 SL_TRAIL_ACTIVATION_R = 6.00            # Zero tight trailing before +6.00R peak (lets early entries ride healthy Wave-1/Wave-2 pullbacks cleanly past 5R!)
 HARD_STOP_ATR_MULT = 2.50               # Capital safety net disaster cap below anchor entry
@@ -334,9 +355,9 @@ OPPOSING_BB_STD_MULT = 1.0
 WARZONE_OPPOSING_SCORE = 2
 
 SOFT_STOP_DISABLE_R = 1.5
-PROFIT_LOCK_TRIGGER_R = 2.25
-PROFIT_LOCK_FLOOR_R = 0.50
-PROFIT_LOCK_STEPS = [(2.25, 0.50), (5.75, 5.00), (8.00, 6.50), (11.00, 9.00), (14.50, 12.00)]
+PROFIT_LOCK_TRIGGER_R = 1.85
+PROFIT_LOCK_FLOOR_R = 0.40
+PROFIT_LOCK_STEPS = [(1.85, 0.40), (5.50, 4.75), (8.00, 6.50), (11.00, 9.00), (14.50, 12.00)]
 POST_LOSS_COOLDOWN_BARS = 25            # Wait N 1m-equiv bars (min 4 bars intraday / 6 bars swing) after a losing exit before re-anchoring
 MAX_CONSECUTIVE_LOSSES_PER_DAY = 1      # Stop re-anchoring a choppy intraday contract after 1 losing stop (0 = unlimited)
 
@@ -1245,7 +1266,7 @@ def _compute_target_sl(row):
             sl_price = max(init_sl, peak - eff_trail_mult * base_atr)
     trailed = abs(sl_price - init_sl) > 1e-9
 
-    # Rule 2: Multi-step Profit Lock synced 1-to-1 with engine (+2.5R -> +0.50R, +6.0R -> +5.00R, +8.5R -> +6.50R, ...)
+    # Rule 2: Multi-step Profit Lock synced 1-to-1 with engine (+1.85R -> +0.40R, +5.50R -> +4.75R, +8.00R -> +6.50R, ...)
     lock_atr = engine_atr if engine_atr > 0 else base_atr
     pl_trig, pl_floor = _active_profit_lock(fav_r_eng)
     if SL_TRAIL_TO_LOCK_FLOOR and anchored and lock_atr > 0 and pl_trig is not None:
@@ -3976,6 +3997,12 @@ def evaluate_anchor_tripwire(
             return False, f"OI Unwinding ({o_dchg:+.1f}% < {max_unwind:+.1f}%)", None
         if o_dchg < 0.0 and (not o_bb_ok or o_dchg < -0.25):
             return False, f"OI Below Session Open ({o_dchg:+.2f}%)", None
+        # Multi-session rolling N-bar OI unwind guard (catches Swing OI short-covering even after session open reset!)
+        _oi_lb_bars = int(OI_ROLLING_UNWIND_BARS or 0)
+        if _oi_lb_bars > 0 and idx_i >= _oi_lb_bars:
+            o_prev_lb = float(o_bb_gate['oi'][idx_i - _oi_lb_bars])
+            if np.isfinite(o_prev_lb) and o_prev_lb > 0.0 and o_val < o_prev_lb * 0.995:
+                return False, f"OI Rolling {_oi_lb_bars}-Bar Unwinding ({(o_val - o_prev_lb)/o_prev_lb*100:+.1f}%)", None
         if np.isfinite(o_mean) and o_mean > 0 and o_val < o_mean and o_bchg <= 0.0:
             return False, f"OI Shrinking ({int(round(o_val)):,} < mean {int(round(o_mean)):,})", None
         oi_expanding = bool(o_bb_ok or (np.isfinite(o_mean) and o_val >= o_mean and o_bchg >= 0.0) or o_bchg > 0.0)
@@ -4065,23 +4092,24 @@ def evaluate_anchor_tripwire(
         # 1. Clean EMA trend alignment on BOTH price/premium and signal series
         p_slope_idx = max(0, idx_i - 3)
         s_slope_idx = max(0, idx_i - 2)
+        _skip_opt_ema50 = bool(SWING_OPTION_SKIP_EMA50 and is_option)
         if is_b:
             if not (c_i > float(ema8_px[idx_i]) and float(ema8_px[idx_i]) > float(ema21_px[idx_i]) and float(ema21_px[idx_i]) > float(ema21_px[p_slope_idx])):
                 return False, "Price EMA trend not stacked bullish"
-            if swing_mode and float(ema21_px[idx_i]) < float(ema50_px[idx_i]) * 0.995:
+            if swing_mode and (not _skip_opt_ema50) and float(ema21_px[idx_i]) < float(ema50_px[idx_i]) * 0.995:
                 return False, "Swing macro EMA21 < EMA50"
             if not (s_i >= float(ema8_sig[idx_i]) * 0.998 and float(ema8_sig[idx_i]) > float(ema21_sig[idx_i]) and float(ema21_sig[idx_i]) > float(ema21_sig[s_slope_idx])):
                 return False, "Signal EMA trend not rising"
-            if swing_mode and float(ema21_sig[idx_i]) < float(ema50_sig[idx_i]) * 0.995:
+            if swing_mode and (not _skip_opt_ema50) and float(ema21_sig[idx_i]) < float(ema50_sig[idx_i]) * 0.995:
                 return False, "Swing signal macro EMA21 < EMA50"
         else:
             if not (c_i < float(ema8_px[idx_i]) and float(ema8_px[idx_i]) < float(ema21_px[idx_i]) and float(ema21_px[idx_i]) < float(ema21_px[p_slope_idx])):
                 return False, "Price EMA trend not stacked bearish"
-            if swing_mode and float(ema21_px[idx_i]) > float(ema50_px[idx_i]) * 1.005:
+            if swing_mode and (not _skip_opt_ema50) and float(ema21_px[idx_i]) > float(ema50_px[idx_i]) * 1.005:
                 return False, "Swing macro EMA21 > EMA50"
             if not (s_i <= float(ema8_sig[idx_i]) * 1.002 and float(ema8_sig[idx_i]) < float(ema21_sig[idx_i]) and float(ema21_sig[idx_i]) < float(ema21_sig[s_slope_idx])):
                 return False, "Signal EMA trend not falling"
-            if swing_mode and float(ema21_sig[idx_i]) > float(ema50_sig[idx_i]) * 1.005:
+            if swing_mode and (not _skip_opt_ema50) and float(ema21_sig[idx_i]) > float(ema50_sig[idx_i]) * 1.005:
                 return False, "Swing signal macro EMA21 > EMA50"
 
         # 2. ADX trend strength, directional dominance & expansion (eliminates flat chop & fading whipsaw bounces)
@@ -4100,12 +4128,17 @@ def evaluate_anchor_tripwire(
             if (not is_b) and mdi_v <= pdi_v:
                 return False, "-DI <= +DI"
 
-        # 3. 2-bar follow-through + Donchian structural consolidation breakout
+        # 3. 2-bar follow-through + Donchian structural consolidation breakout + Momentum Sweep
         if idx_i > 0:
             if is_b and (c_i <= float(_px_arr[idx_i - 1]) or s_i <= float(_sig_arr[idx_i - 1])):
                 return False, "No 2-bar bullish follow-through"
             if (not is_b) and (c_i >= float(_px_arr[idx_i - 1]) or s_i >= float(_sig_arr[idx_i - 1])):
                 return False, "No 2-bar bearish follow-through"
+            if ENABLE_MOMENTUM_SWEEP_GATE and bar_high is not None and bar_low is not None:
+                if is_b and c_i < float(bar_high[idx_i - 1]) * 0.9985:
+                    return False, "No momentum sweep above prior high"
+                if (not is_b) and c_i > float(bar_low[idx_i - 1]) * 1.0015:
+                    return False, "No momentum sweep below prior low"
         lb_st = max(0, idx_i - _brk_lb)
         if idx_i > lb_st:
             # Use close-based Donchian box on options (avoids 1-tick illiquid option wicks blocking clean Wave-2 breakouts)
@@ -4134,6 +4167,9 @@ def evaluate_anchor_tripwire(
                     return False, "Green entry candle"
                 if (h_i - c_i) / rng_i < _min_clv:
                     return False, "Weak lower-wick close (CLV fail)"
+            _min_ebr = float(REGIME_ENTRY_MIN_BODY_RATIO or 0.0)
+            if _min_ebr > 0.0 and (abs(c_i - o_i) / rng_i) < _min_ebr:
+                return False, f"Weak entry candle body ({abs(c_i - o_i)/rng_i:.2f} < {_min_ebr:.2f})"
             # Reject entering right after an extreme exhaustion blowoff candle
             if idx_i > 0 and eff_atr_chk > 0 and (not is_win_reanc):
                 prev_rng = float(bar_high[idx_i - 1]) - float(bar_low[idx_i - 1])
@@ -4142,11 +4178,26 @@ def evaluate_anchor_tripwire(
                     if step_move < 0.35 * prev_rng:
                         return False, "Post-climax stalling bar"
 
-        # 5. Early breakout launch zone: reject overextended entries far from EMA21
+        # 5. Early breakout launch zone: reject overextended / parabolic entries far from EMA21 & support
         if eff_atr_chk > 0 and (not is_win_reanc):
+            _eff_stretch = (
+                float(CASH_MAX_EMA21_STRETCH_ATR)
+                if ((not is_option) and float(CASH_MAX_EMA21_STRETCH_ATR or 0.0) > 0.0)
+                else _max_ema_stretch
+            )
             dist_ema21 = (c_i - float(ema21_px[idx_i])) if is_b else (float(ema21_px[idx_i]) - c_i)
-            if dist_ema21 > _max_ema_stretch * eff_atr_chk:
-                return False, f"Overextended from EMA21 ({dist_ema21 / eff_atr_chk:.1f} ATR > {_max_ema_stretch:g})"
+            if dist_ema21 > _eff_stretch * eff_atr_chk:
+                return False, f"Overextended from EMA21 ({dist_ema21 / eff_atr_chk:.1f} ATR > {_eff_stretch:g})"
+            _max_5r = float(REGIME_MAX_5BAR_RUN_ATR or 0.0)
+            if _max_5r > 0.0 and idx_i >= 5:
+                _run5 = (c_i - float(_px_arr[idx_i - 5])) if is_b else (float(_px_arr[idx_i - 5]) - c_i)
+                if _run5 > _max_5r * eff_atr_chk:
+                    return False, f"Parabolic 5-bar exhaustion ({_run5 / eff_atr_chk:.1f} ATR > {_max_5r:g})"
+            _sup_prox = float(REGIME_SUPPORT_PROXIMITY_ATR or 0.0)
+            if _sup_prox > 0.0 and bar_low is not None and bar_high is not None:
+                _gap_ema8 = (float(bar_low[idx_i]) - float(ema8_px[idx_i])) if is_b else (float(ema8_px[idx_i]) - float(bar_high[idx_i]))
+                if _gap_ema8 > _sup_prox * eff_atr_chk:
+                    return False, f"Mid-air entry far from EMA8 support ({_gap_ema8 / eff_atr_chk:.1f} ATR > {_sup_prox:g})"
 
         # 5b. Mathematical Anti-Choppy & True-Trend Filter (CHOP + Kaufman ER + Linear Regression R^2 + Body Efficiency + 3x Causal HTF)
         if idx_i >= 5:
@@ -4173,7 +4224,7 @@ def evaluate_anchor_tripwire(
                         return False, "Unconfirmed 1-bar EMA8 pop (needs bar-2 continuation)"
                     if (not is_b) and float(_px_arr[idx_i - 1]) >= float(ema8_px[idx_i - 1]):
                         return False, "Unconfirmed 1-bar EMA8 drop (needs bar-2 continuation)"
-                # Anti-Single-Bar-Spike Dominance: reject if 1 outlier bar accounts for >62% of entire 8-bar net move
+                # Anti-Single-Bar-Spike Dominance: reject if 1 outlier bar accounts for >max ratio of entire 8-bar net move
                 if (not is_win_reanc) and idx_i >= 8:
                     _net8 = abs(float(_px_arr[idx_i]) - float(_px_arr[idx_i - 8]))
                     _max1 = max(abs(float(_px_arr[_k]) - float(_px_arr[_k - 1])) for _k in range(idx_i - 7, idx_i + 1))
@@ -4194,13 +4245,18 @@ def evaluate_anchor_tripwire(
                 hc = float(_htf_ctx['close'][idx_i])
                 he5 = float(_htf_ctx['ema5'][idx_i])
                 he13 = float(_htf_ctx['ema13'][idx_i])
+                he5_prev = float(_htf_ctx['ema5'][max(0, idx_i - 3)])
                 hch = float(_htf_ctx['chop'][idx_i])
                 if np.isfinite(hch) and hch > _htf_max_chop:
                     return False, f"HTF Choppy (3x-HTF CHOP {hch:.1f} > {_htf_max_chop:g})"
-                if is_b and not (hc > he5 and he5 >= he13 * 0.998):
-                    return False, "3x-HTF EMA trend not bullish"
-                if (not is_b) and not (hc < he5 and he5 <= he13 * 1.002):
-                    return False, "3x-HTF EMA trend not bearish"
+                if is_b:
+                    _htf_ok = (hc > he5 and he5 >= he13 * 0.998) or (bool(HTF_USE_SLOPE_FALLBACK) and hc > he5 and he5 > he5_prev and hc >= he13 * 0.999)
+                    if not _htf_ok:
+                        return False, "3x-HTF EMA trend not bullish"
+                else:
+                    _htf_ok = (hc < he5 and he5 <= he13 * 1.002) or (bool(HTF_USE_SLOPE_FALLBACK) and hc < he5 and he5 < he5_prev and hc <= he13 * 1.001)
+                    if not _htf_ok:
+                        return False, "3x-HTF EMA trend not bearish"
 
         # 6. Opening Range Breakout (15m Intraday ORB), Session VWAP, & Underlying Spot Anti-Chop + Structural Confirmation
         if (not swing_mode) and (_px_orh is not None) and (_px_orl is not None):
@@ -4220,22 +4276,41 @@ def evaluate_anchor_tripwire(
                     return False, f"Spot Low Efficiency (ER {float(_sp_er[idx_i]):.2f} < {_sp_min_er:.2f})"
                 if _sp_r2 is not None and np.isfinite(_sp_r2[idx_i]) and float(_sp_r2[idx_i]) < _sp_min_r2:
                     return False, f"Spot Erratic/Spike (R² {float(_sp_r2[idx_i]):.2f} < {_sp_min_r2:.2f})"
+            # Spot Real-Move & Candle Conviction Gate (100% kills IV-spike-on-choppy-spot & upper-wick ORH fakeouts!)
+            _sp_min_mv = float(SPOT_MIN_3BAR_MOVE_PCT_SWING if swing_mode else SPOT_MIN_3BAR_MOVE_PCT_INTRADAY)
+            if _sp_min_mv > 0.0 and idx_i >= 3:
+                sc_p3 = float(_sp_c[idx_i - 3])
+                if sc_p3 > 0.0:
+                    sp_mv3 = ((sc_i - sc_p3) / sc_p3) * (100.0 if _sp_is_call else -100.0)
+                    if sp_mv3 < _sp_min_mv:
+                        return False, f"Spot 3-bar move weak ({sp_mv3:+.2f}% < {_sp_min_mv:.2f}%)"
+            _sp_clv_min = float(SPOT_MIN_CLV or 0.0)
+            if _sp_clv_min > 0.0 and _sp_h is not None and _sp_l is not None:
+                sp_rng = max(float(_sp_h[idx_i]) - float(_sp_l[idx_i]), 1e-6)
+                sp_clv = ((sc_i - float(_sp_l[idx_i])) / sp_rng) if _sp_is_call else ((float(_sp_h[idx_i]) - sc_i) / sp_rng)
+                if sp_clv < _sp_clv_min:
+                    return False, f"Spot weak candle close (CLV {sp_clv:.2f} < {_sp_clv_min:.2f})"
             if _sp_htf is not None and idx_i >= 9:
                 shc = float(_sp_htf['close'][idx_i])
                 she5 = float(_sp_htf['ema5'][idx_i])
                 she13 = float(_sp_htf['ema13'][idx_i])
+                she5_prev = float(_sp_htf['ema5'][max(0, idx_i - 3)])
                 shch = float(_sp_htf['chop'][idx_i])
                 if np.isfinite(shch) and shch > _htf_max_chop + 2.0:
                     return False, f"Spot 3x-HTF Choppy ({shch:.1f})"
-                if _sp_is_call and not (shc > she5 and she5 >= she13 * 0.9985):
-                    return False, "Spot 3x-HTF not bullish (CE)"
-                if (not _sp_is_call) and not (shc < she5 and she5 <= she13 * 1.0015):
-                    return False, "Spot 3x-HTF not bearish (PE)"
+                if _sp_is_call:
+                    _sp_htf_ok = (shc > she5 and she5 >= she13 * 0.9985) or (bool(HTF_USE_SLOPE_FALLBACK) and shc > she5 and she5 > she5_prev and shc >= she13 * 0.999)
+                    if not _sp_htf_ok:
+                        return False, "Spot 3x-HTF not bullish (CE)"
+                else:
+                    _sp_htf_ok = (shc < she5 and she5 <= she13 * 1.0015) or (bool(HTF_USE_SLOPE_FALLBACK) and shc < she5 and she5 < she5_prev and shc <= she13 * 1.001)
+                    if not _sp_htf_ok:
+                        return False, "Spot 3x-HTF not bearish (PE)"
             if _sp_is_call:
                 # CE option requires genuinely bullish Underlying Spot: EMA stack + VWAP + 15m ORB + Close Donchian break
                 if not (sc_i > float(_sp_ema8[idx_i]) and float(_sp_ema8[idx_i]) > float(_sp_ema21[idx_i]) and float(_sp_ema21[idx_i]) > float(_sp_ema21[sp_slope_idx])):
                     return False, "Spot EMA trend not bullish (CE)"
-                if swing_mode and float(_sp_ema21[idx_i]) < float(_sp_ema50[idx_i]) * 0.996:
+                if swing_mode and float(_sp_ema21[idx_i]) < float(_sp_ema50[idx_i]) * 0.996 and not (sc_i > float(_sp_ema50[idx_i]) and float(_sp_ema8[idx_i]) > float(_sp_ema50[idx_i])):
                     return False, "Spot swing EMA21 < EMA50 (CE)"
                 if _sp_vwap is not None and sc_i <= float(_sp_vwap[idx_i]):
                     return False, "Spot below Session VWAP (CE)"
@@ -4247,7 +4322,7 @@ def evaluate_anchor_tripwire(
                 # PE option requires genuinely bearish Underlying Spot: EMA stack + VWAP + 15m ORB + Close Donchian break
                 if not (sc_i < float(_sp_ema8[idx_i]) and float(_sp_ema8[idx_i]) < float(_sp_ema21[idx_i]) and float(_sp_ema21[idx_i]) < float(_sp_ema21[sp_slope_idx])):
                     return False, "Spot EMA trend not bearish (PE)"
-                if swing_mode and float(_sp_ema21[idx_i]) > float(_sp_ema50[idx_i]) * 1.004:
+                if swing_mode and float(_sp_ema21[idx_i]) > float(_sp_ema50[idx_i]) * 1.004 and not (sc_i < float(_sp_ema50[idx_i]) and float(_sp_ema8[idx_i]) < float(_sp_ema50[idx_i])):
                     return False, "Spot swing EMA21 > EMA50 (PE)"
                 if _sp_vwap is not None and sc_i >= float(_sp_vwap[idx_i]):
                     return False, "Spot above Session VWAP (PE)"
@@ -4395,15 +4470,23 @@ def evaluate_anchor_tripwire(
                         if (float(close[i]) - recent_lo) > max_run_mult * eff_atr_chk:
                             opt_px_ok = False
 
-            # Mandatory Lock 1 (BB/KC) + Lock 2 (3/4 Structure) + Lock 3 (Kinetic Shock OR Mathematically Smooth Institutional Trend)
+            # Mandatory Lock 1 (BB/KC) + Lock 2 (3/4 Structure) + Lock 3 (Kinetic Shock OR Mathematically Smooth Institutional Trend OR Squeeze Release)
+            _sm_chop = float(SWING_SMOOTH_IGN_MAX_CHOP if swing_mode else SMOOTH_IGN_MAX_CHOP)
+            _sm_er = float(SWING_SMOOTH_IGN_MIN_ER if swing_mode else SMOOTH_IGN_MIN_ER)
+            _sm_r2 = float(SWING_SMOOTH_IGN_MIN_R2 if swing_mode else SMOOTH_IGN_MIN_R2)
             _smooth_trend_ign = bool(
                 i >= 6
-                and float(_px_chop[i]) <= 51.0
-                and float(_px_er[i]) >= 0.40
-                and float(_px_r2[i]) >= 0.62
+                and float(_px_chop[i]) <= _sm_chop
+                and float(_px_er[i]) >= _sm_er
+                and float(_px_r2[i]) >= _sm_r2
             )
-            bull_trigger_ok = bull_struct and (bull_shock or is_winning_reanchor or _smooth_trend_ign) and bb_kc_bull_fire
-            bear_trigger_ok = bear_struct and (bear_shock or is_winning_reanchor or _smooth_trend_ign) and bb_kc_bear_fire
+            _squeeze_release = False
+            if ENABLE_SQUEEZE_LAUNCH_RELAX and i >= 6:
+                # True Volatility Squeeze Release: BB was compressed inside KC in at least 2 of the last 6 bars and just expanded!
+                _sq_cnt = sum(1 for _k in range(i - 6, i) if (bb_upper[_k] <= kc_upper[_k] and bb_lower[_k] >= kc_lower[_k]))
+                _squeeze_release = bool(_sq_cnt >= 2)
+            bull_trigger_ok = bull_struct and (bull_shock or is_winning_reanchor or _smooth_trend_ign or _squeeze_release) and bb_kc_bull_fire
+            bear_trigger_ok = bear_struct and (bear_shock or is_winning_reanchor or _smooth_trend_ign or _squeeze_release) and bb_kc_bear_fire
 
             if opt_px_ok and allow_bull and (not is_late_session[i]) and bull_trigger_ok:
                 if not iv_ok_bull:
@@ -4558,6 +4641,17 @@ def evaluate_anchor_tripwire(
                         reason = f"Trailing SL ({base_trail:g} ATR)"
                     else:
                         reason = f"Fixed SL ({fixed_sl_mult:g} ATR)"
+
+            # Immediate Post-Anchor Breakout-Failure Micro-Stop (cuts fakeouts early before deep bleed!)
+            _ff_bars = int(FAST_FAIL_BARS or 0)
+            if reason is None and _ff_bars > 0 and (j - anchor['idx']) <= _ff_bars and max_r < float(FAST_FAIL_MIN_PEAK_R or 0.50):
+                _ff_cut = float(FAST_FAIL_CUT_R or 0.85)
+                if curr_r <= -_ff_cut:
+                    anc_lo = float(bar_low[anchor['idx']]) if bar_low is not None else anchor_eval
+                    anc_hi = float(bar_high[anchor['idx']]) if bar_high is not None else anchor_eval
+                    if (is_bull and ev_j < anc_lo) or ((not is_bull) and ev_j > anc_hi):
+                        reason = f"Fast-Fail Breakout Invalidation ({curr_r:.2f}R <= -{_ff_cut:g}R)"
+                        exit_px = ev_j
 
             # Unified Option |Delta| exit (only armed on 5R+ runners or deep-ITM saturation so winners never get cut before 5R)
             if reason is None and ENABLE_OPTION_DELTA_EXIT and is_option and is_bull and _live_d is not None and d_eff_atr > 0:
