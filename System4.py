@@ -3,15 +3,18 @@
 Strict Institutional Volatility Tracker (Upstox) - System 4.0 (Early-Inception + Sync(3/3)/Sync(2/3) Build)
 + Early-Inception Momentum Engine (5m Intraday / 15m Swing, raw un-lagged OHLC by default; optional --heikin-ashi):
   Catches breakouts at ignition instead of climax tops, with anti-exhaustion guards & tight freshness anti-chase caps.
-+ High-Conviction 6-Pillar Regime Gate & 5R+ Runner Stepped SL / Profit-Lock Engine (1-to-1 with Displayed SL Column):
-  - 6-Pillar Entry Discipline: 3/4 Kinetic Structure + Shock Ignition + EMA8/21/50 stack + ADX/DI dominance + Donchian breakout + Candle CLV >= 0.62.
-  - Initial 1.65 ATR candle-close SL (anchor-based 3.2 ATR disaster cap); zero tight trailing before +6.5R so early entries ride Wave-1/Wave-2 cleanly past 5R.
-  - Multi-step SL-M Profit Lock (+2.5R -> +0.50R breakeven shield, +6.0R -> +5.00R guaranteed 5R lock, +8.5R -> +6.50R, +11.5R -> +9.00R, +15.0R -> +12.00R).
-  - Runner-gated Option |Delta| trail computed on raw un-shrunk Δ-ATR (armed only at +6.5R+ or deep-ITM saturation, never cutting below 5R).
-+ Unified Sync(3/3) & Sync(2/3) Default Email Pipeline:
-  - Sends Sync(3/3) / Sync(2/3) Pure 1st-Time (or Fresh Swing) + Still Holding Good emails by default (never [SYNC] All Window Popups by default).
-  - 3-Pillar Sync in Stock F&O / Cash (Stock + Sectoral Index + Broad Market NIFTY 50 or 2+ Sectors) and Multi-Index Sync in Index Options.
-+ Current-Candle Indicator Scoring (BB, BB>KC, MACD, OBV, ADX, +DI/-DI): 0/1/2 per column (Score /12 when Delta+Volume active; 0/1 -> /6 otherwise).
++ High-Conviction Anti-Chop & True-Trend Gate + 5R+ Runner Stepped SL / Profit-Lock Engine (1-to-1 with Displayed SL Column):
+  - 3-Engine Option Confirmation: Black-Scholes |Delta| + Volume + Open Interest (OI) across all 6 indicators (BB, BB>KC, MACD, OBV, ADX, +DI/-DI -> 0/1/2/3 each, Score /18).
+  - Anti-Choppy / True-Trend Discipline: Choppiness Index (CHOP <= 56 Intraday / 58 Swing) + Kaufman Efficiency Ratio (ER >= 0.35 / 0.30) + EMA8/21/50 stack + ADX/DI dominance + 15m ORB + Session VWAP + Underlying Spot Confirmation + Institutional Volume & OI Long-Buildup (blocks OI unwinding traps).
+  - Initial 1.25 ATR candle-close SL (4:1 initial reward:risk, anchor-based 2.50 ATR disaster cap); zero tight trailing before +6.0R so early entries ride Wave-1/Wave-2 cleanly past 5R.
+  - Multi-step SL-M Profit Lock (+2.25R -> +0.50R breakeven shield, +5.75R -> +5.00R guaranteed 5R lock, +8.00R -> +6.50R, +11.00R -> +9.00R, +14.50R -> +12.00R).
+  - Runner-gated Option |Delta| trail computed on raw un-shrunk Δ-ATR (armed only at +6.0R+ or deep-ITM saturation, never cutting below 5R).
+  - Anti-Chase Option Cap (<= 35% from session open) + 15-min Opening Range Warmup (09:15-09:30) blocking opening-noise fakeouts without starving real trend days.
++ Positive-Momentum Sync(3/3) & Sync(2/3) + Zero-Empty-Email + Live-Health Still-Holding Pipeline:
+  - Sends Sync(3/3) / Sync(2/3) Pure 1st-Time (or Fresh Swing) + Still Holding Good emails ONLY when >= 1 synced stock/strike exists (hard-blocked when 0 stocks/strikes found).
+  - Positive-Momentum Non-Choppy Sync: indices must be genuinely green (>= +0.30R Intraday / +0.50R Swing, Day move >= 0.30% Broad / 0.40% Sector, Score >= 3/6, CHOP <= 58) — flat/red/choppy indices never trigger fake Sync(3/3).
+  - Still-Holding Health Gate: requires live +R >= +0.25R, active MACD/ADX trend momentum, live Risk:Reward < 0.98:1, non-choppy structure, bounded pullback, and no OI unwinding.
++ Current-Candle Indicator Scoring (BB, BB>KC, MACD, OBV, ADX, +DI/-DI): 0/1/2/3 per column (Score /18 when Delta+Volume+OI active; /12 when 2 engines; /6 otherwise).
 + 30-Day 1m API Chunking with 7-Day Automatic Fallback + Stage-1 Sector Pruning & Multi-Sector Interactive HTML Attachments.
 """
 import os, sys, re, html, argparse, traceback, urllib.parse, gzip, json, time, threading, math
@@ -45,7 +48,10 @@ HTML_DASHBOARD_PATH = "system4_dashboard.html"
 SEND_STILL_HOLDING_EMAIL = False                 # Unfiltered Still-Holding email (OFF by default; sync-only email used instead)
 EMAIL_SEND_ONLY_WHEN_STILL_HOLDING_GT_0 = True   # Only send if at least 1 setup still holds good
 STILL_HOLDING_EXCLUDE_PURE_1ST_TIME = True       # Avoid duplicating brand-new Pure 1st-Time popups into the Still-Holding email
-STILL_HOLDING_MIN_R = 0.0                        # Minimum live R-multiple for Still-Holding email (0.0 = non-underwater only; e.g. -0.5 to allow slightly red)
+STILL_HOLDING_MIN_R = 0.25                       # Minimum live R-multiple for Still-Holding email (+0.25R = genuinely green setups only)
+STILL_HOLDING_MAX_PULLBACK_R_INTRADAY = 0.85     # Block Still-Holding setups already fading > 0.85R off peak (Intraday)
+STILL_HOLDING_MAX_PULLBACK_R_SWING = 1.50        # Block Still-Holding setups already fading > 1.50R off peak (Swing)
+STILL_HOLDING_MAX_RISK_REWARD = 0.98             # Block Still-Holding setups with poor live Risk:Reward >= 0.98:1 (reward must strictly exceed risk)
 EMAIL_ATTACH_STILL_HOLDING_HTML = True           # Attach interactive HTML for still-holding setups
 EMAIL_STILL_HOLDING_ATTACHMENT_FILENAME = "System4_Still_Holding_Setups.html"
 ENV_SEND_STILL_HOLDING_EMAIL = "SEND_STILL_HOLDING_EMAIL"
@@ -57,6 +63,12 @@ ENV_STILL_HOLDING_MIN_R = "STILL_HOLDING_MIN_R"
 SEND_SYNC_1ST_TIME_EMAIL = True                  # Master toggle: send Sync(3/3) / Sync(2/3) Pure 1st-Time / Fresh Swing email by default (never [SYNC] All Window Popups)
 SEND_SYNC_STILL_HOLDING_EMAIL = True             # Master toggle: send Sync(3/3) / Sync(2/3) Still Holding Good email by default
 MIN_SYNC_SCORE = 2                               # Minimum sync tier for Sync emails & default display: 2 = Sync(2/3) & Sync(3/3), 3 = Sync(3/3) only, 1 = include solo
+SYNC_INDEX_MIN_R_INTRADAY = 0.30                 # Index must be genuinely positive (>= +0.30R) to count as a Sync pillar in Intraday (never red/reversing)
+SYNC_INDEX_MIN_R_SWING = 0.50                    # Index must be genuinely positive (>= +0.50R) to count as a Sync pillar in Swing
+SYNC_BROAD_INDEX_MIN_DAY_PCT = 0.30              # Broad index (NIFTY 50) must move >= 0.30% in trade direction (blocks flat -0.20% chop mornings)
+SYNC_SECTOR_INDEX_MIN_DAY_PCT = 0.40             # Sectoral index must move >= 0.40% in trade direction to count as institutional sector flow
+SYNC_INDEX_MIN_SCORE = 3                         # Index must maintain active indicator score >= 3/6 to confirm live trend
+SYNC_INDEX_MAX_CHOP = 58.0                       # Index Choppiness Index must be <= 58.0 (blocks choppy range-bound indices from triggering Sync)
 ENV_MIN_SYNC_SCORE = "MIN_SYNC_SCORE"
 ONLY_RUN_SYNCED_SECTORS = False                  # Optional speed toggle: when True (or --only-synced-sectors), skip downloading Stage-2 stocks/options whose sectors aren't active in Stage-1 (when unfiltered emails are OFF)
 ENV_ONLY_RUN_SYNCED_SECTORS = "ONLY_RUN_SYNCED_SECTORS"
@@ -150,13 +162,13 @@ SWING_MODE_ACTIVE = False               # Automatically set True for Swing-profi
 SWING_LOOKBACK_SESSIONS = 5             # Multi-day stateful anchor carryover window (overridden per mode by MODE_PROFILES)
 SWING_FRESH_SESSIONS = 1                # Anchors within last N trading sessions count as Fresh Swing (1 = today's fresh breakouts only)
 SWING_DELTA_MIN_ABS = 0.42              # Minimum live |Delta| for swing entry (avoids heavy OTM Charm decay)
-SWING_DELTA_MAX_ABS = 0.78              # Maximum live |Delta| for swing entry (anti-saturation ceiling)
+SWING_DELTA_MAX_ABS = 0.86              # Maximum live |Delta| for swing entry (anti-saturation ceiling just below 0.88 ITM profit-lock)
 SWING_DELTA_EXIT_FLOOR = 0.28           # Structural |Delta| invalidation floor for Swing options (kills swing only on deep OTM breakdown)
 INTRADAY_DELTA_EXIT_FLOOR = 0.0         # Optional structural |Delta| floor for Intraday options (0.0 = disabled; trail stop handles exits)
 ENABLE_OPTION_DELTA_EXIT = True         # Run profit-gated |Delta| trailing stop + saturation profit-lock alongside candle-close SL
 ENV_ENABLE_OPTION_DELTA_EXIT = "ENABLE_OPTION_DELTA_EXIT"
 SWING_DELTA_TRAIL_ATR_MULT = 2.5        # Active |Delta| trailing stop distance in raw Delta-ATR units (profiled: 2.5 Intraday / 2.6 Swing)
-DELTA_EXIT_ACTIVATION_R = 6.50          # Arm Delta trailing stop only on 6.5R+ runners or deep-ITM saturation (never cuts winners before 5R)
+DELTA_EXIT_ACTIVATION_R = 6.00          # Arm Delta trailing stop only on 6.0R+ runners or deep-ITM saturation (never cuts winners before 5R)
 SWING_DELTA_PROFIT_LOCK_ABS = 0.88      # Tighten |Delta| trail once Peak |Delta| reaches deep ITM saturation
 SWING_DELTA_PROFIT_LOCK_TRAIL_MULT = 1.6
 SWING_CHARM_REF_DTE_DAYS = 15.0         # Constant-horizon reference DTE (days) to neutralize Charm on current expiry
@@ -176,7 +188,7 @@ SESSION_CLOSE_MIN = 15 * 60 + 30
 LAST_NEW_ANCHOR_MIN = 15 * 60 + 15
 CANDLE_TF_MIN = 15                      # Engine candle timeframe in minutes (overridden per mode by MODE_PROFILES; CLI --candle-tf)
 ENV_CANDLE_TF_MIN = "CANDLE_TF_MIN"
-ANCHOR_OPEN_WARMUP_BARS = 5
+ANCHOR_OPEN_WARMUP_BARS = 15            # 15-min Intraday Opening Range warmup (09:15-09:30) blocks 09:20 stop-hunt noise while catching early 09:35+ institutional trends
 DEFAULT_SNAPSHOT_TIME = "15:30"
 CHECKPOINT_INTERVAL_MIN = 5
 BACKTRACE_CHECKPOINTS = True
@@ -256,12 +268,32 @@ SHOCK_FLOW_MIN_THRESHOLD = 0.0
 OPTION_MAX_ENTRY_BAR_ATR = 2.8          # Anti-exhaustion guard: skip entering on a single blown-out climax option candle > 2.8x ATR
 OPTION_MAX_PRE_BREAKOUT_RUN_ATR = 3.2   # Anti-chase guard: skip entering if option already jumped > 3.2x ATR above its 4-bar base before trigger
 ENABLE_HIGH_CONVICTION_REGIME_GATE = True  # 6-Pillar institutional trend stack + Donchian breakout + candle conviction + ADX strength gate
-REGIME_ADX_MIN_INTRADAY = 18.0          # Minimum ADX trend strength in Intraday modes (blocks flat sideways chop)
-REGIME_ADX_MIN_SWING = 18.0             # Minimum ADX trend strength in Swing modes (catches Day-1 ignition early while blocking chop)
+REGIME_ADX_MIN_INTRADAY = 21.5          # Minimum ADX trend strength in Intraday modes (blocks flat chop & weak whipsaw bounces)
+REGIME_ADX_MIN_SWING = 20.5             # Minimum ADX trend strength in Swing modes (blocks multi-day chop & weak whipsaw bounces)
 REGIME_DONCHIAN_BARS_INTRADAY = 10      # Structural breakout box length (bars) in Intraday
 REGIME_DONCHIAN_BARS_SWING = 10         # Structural breakout box length (bars) in Swing
 REGIME_MIN_CLV = 0.62                   # Minimum Candle Close Location Value (closes in upper 38% for BULL / lower 38% for BEAR — kills spike-fade wicks)
-REGIME_MAX_EMA21_STRETCH_ATR = 3.2      # Anti-stretch cap above EMA21 (ensures early breakout launch, never late exhaustion)
+REGIME_MAX_EMA21_STRETCH_ATR = 4.5      # Anti-stretch cap above EMA21 (blocks parabolic blowoffs while allowing genuine post-ORB breakouts from quiet base ATR)
+REGIME_CHOP_PERIOD = 14                 # Choppiness Index lookback bars (>61.8 = pure chop, <56 = true directional trend)
+REGIME_ER_PERIOD = 10                   # Kaufman Efficiency Ratio lookback bars (0 = pure whipsaw chop, 1 = clean straight trend)
+REGIME_R2_PERIOD = 10                   # Rolling Linear Regression R^2 lookback bars (separates smooth institutional trends >=0.56 from 1-bar spike traps & whipsaws <0.45)
+REGIME_MAX_CHOP_INTRADAY = 53.5         # Maximum allowed Choppiness Index for Intraday entries (blocks sideways/whipsaw chop)
+REGIME_MAX_CHOP_SWING = 54.0            # Maximum allowed Choppiness Index for Swing entries (blocks multi-day sideways chop)
+REGIME_MIN_ER_INTRADAY = 0.36           # Minimum Kaufman Efficiency Ratio for Intraday entries (requires smooth directional impulse)
+REGIME_MIN_ER_SWING = 0.34              # Minimum Kaufman Efficiency Ratio for Swing entries
+REGIME_MIN_R2_INTRADAY = 0.56           # Minimum Linear Regression R^2 for Intraday entries (kills 1-bar spike traps & erratic whipsaws)
+REGIME_MIN_R2_SWING = 0.56              # Minimum Linear Regression R^2 for Swing entries
+REGIME_MIN_BODY_EFF = 0.44              # Minimum 4-bar avg candle body-to-range ratio in non-ultra-smooth trends (kills wide-wick chaotic chop candles)
+REGIME_MIN_BODY_EFF_SMOOTH = 0.28       # Relaxed body efficiency floor ONLY when CHOP<=46, ER>=0.52, R^2>=0.72 (captures smooth institutional grinds)
+REGIME_MAX_SPIKE_DOM_RATIO = 0.56       # Anti-Single-Bar-Spike Dominance: reject when 1 outlier bar accounts for >56% of the entire 8-bar net move
+HTF_MAX_CHOP_INTRADAY = 58.0            # Causal 3x Higher-Timeframe (15m for 5m intraday) max Choppiness Index
+HTF_MAX_CHOP_SWING = 58.0               # Causal 3x Higher-Timeframe (45m for 15m swing) max Choppiness Index
+SPOT_MAX_CHOP_INTRADAY = 55.0           # Underlying Spot max Choppiness Index for Intraday option entries
+SPOT_MAX_CHOP_SWING = 56.0              # Underlying Spot max Choppiness Index for Swing option entries
+SPOT_MIN_ER_INTRADAY = 0.32             # Underlying Spot min Efficiency Ratio for Intraday option entries
+SPOT_MIN_ER_SWING = 0.30                # Underlying Spot min Efficiency Ratio for Swing option entries
+SPOT_MIN_R2_INTRADAY = 0.52             # Underlying Spot min Linear Regression R^2 (kills IV-spike-on-choppy-spot traps)
+SPOT_MIN_R2_SWING = 0.52                # Underlying Spot min Linear Regression R^2 in Swing
 
 # --- 0.7 BASE ATR, TRAILING STOPS, PROFIT RATCHET & TARGET/SL ---
 ATR_BASIS_PERIOD = 14
@@ -271,7 +303,7 @@ ATR_MIN_BARS = 5                        # Fewer completed bars than this at ATR_
 ATR_FALLBACK_TF = "15min"               # Used ONLY for contracts too young for ATR_BASIS_TF (e.g. new weekly options). "off" = skip them instead
 MIN_ATR_PCT = 0.005
 INDEX_MIN_ATR_PCT = 0.0025
-OPT_MIN_ATR_PCT = 0.03
+OPT_MIN_ATR_PCT = 0.04
 MAX_ATR_PCT = 0.06                      # stocks / cash equity
 INDEX_MAX_ATR_PCT = 0.04                # sectoral indices
 OPT_MAX_ATR_PCT = 0.18                  # option premiums (tightened from 0.35 so R-multiples & Profit Locks trigger realistically)
@@ -286,13 +318,13 @@ ENV_OPT_MAX_ATR_PCT = "OPT_MAX_ATR_PCT"
 ABSOLUTE_MIN_ATR = 0.01
 
 # --- 5R+ RUNNER STEPPED SL & PROFIT-LOCK ENGINE (1-to-1 WITH DISPLAYED SL COLUMN) ---
-# Rule 1: Clean 1.65 ATR initial SL (survives normal breakout retests); wide 2.50 ATR runner trail activates ONLY at +6.5R so Wave-1->Wave-2 runners NEVER get chopped below 5R!
-# Rule 2: Multi-step SL-M Profit Lock (+2.50R -> +0.50R breakeven shield, +6.00R -> +5.00R guaranteed 5R lock, +8.50R -> +6.50R, +11.50R -> +9.00R, +15.00R -> +12.00R)
-TRAILING_SL_ATR_MULT = 2.50             # Rule 1: wide post-5R trend-ride trailing stop distance behind peak once armed
-SL_TRAIL_ACTIVATION_R = 6.50            # Zero tight trailing before +6.50R peak (lets early entries ride healthy Wave-1/Wave-2 pullbacks cleanly past 5R!)
-HARD_STOP_ATR_MULT = 3.20               # Capital safety net disaster cap below anchor entry
+# Rule 1: Crisp 1.25 ATR initial SL (4:1 initial Reward:Risk to 5R T1); wide 2.25 ATR runner trail activates ONLY at +6.0R so Wave-1->Wave-2 runners NEVER get chopped below 5R!
+# Rule 2: Multi-step SL-M Profit Lock (+2.25R -> +0.50R breakeven shield, +5.75R -> +5.00R guaranteed 5R lock, +8.00R -> +6.50R, +11.00R -> +9.00R, +14.50R -> +12.00R)
+TRAILING_SL_ATR_MULT = 2.25             # Rule 1: wide post-5R trend-ride trailing stop distance behind peak once armed
+SL_TRAIL_ACTIVATION_R = 6.00            # Zero tight trailing before +6.00R peak (lets early entries ride healthy Wave-1/Wave-2 pullbacks cleanly past 5R!)
+HARD_STOP_ATR_MULT = 2.50               # Capital safety net disaster cap below anchor entry
 HARD_STOP_RUNNER_TRIGGER_R = 10.00      # Rule 2 mega-runner tier: tighten trailing stop ONLY after +10.0R peak
-HARD_STOP_RUNNER_ATR_MULT = 1.80        # Mega-runner trailing stop in ATR (protects 8R+ gains while letting mega-trends compound)
+HARD_STOP_RUNNER_ATR_MULT = 1.65        # Mega-runner trailing stop in ATR (protects 8R+ gains while letting mega-trends compound)
 SOFT_STOP_ATR_MULT = TRAILING_SL_ATR_MULT
 SOFT_STOP_OPPOSING_SCORE = 4
 ENABLE_KINETIC_SOFT_STOP = False        # Disabled in clean stepped SL engine
@@ -302,14 +334,14 @@ OPPOSING_BB_STD_MULT = 1.0
 WARZONE_OPPOSING_SCORE = 2
 
 SOFT_STOP_DISABLE_R = 1.5
-PROFIT_LOCK_TRIGGER_R = 2.50
+PROFIT_LOCK_TRIGGER_R = 2.25
 PROFIT_LOCK_FLOOR_R = 0.50
-PROFIT_LOCK_STEPS = [(2.50, 0.50), (6.00, 5.00), (8.50, 6.50), (11.50, 9.00), (15.00, 12.00)]
+PROFIT_LOCK_STEPS = [(2.25, 0.50), (5.75, 5.00), (8.00, 6.50), (11.00, 9.00), (14.50, 12.00)]
 POST_LOSS_COOLDOWN_BARS = 25            # Wait N 1m-equiv bars (min 4 bars intraday / 6 bars swing) after a losing exit before re-anchoring
 MAX_CONSECUTIVE_LOSSES_PER_DAY = 1      # Stop re-anchoring a choppy intraday contract after 1 losing stop (0 = unlimited)
 
 TARGET_ATR_MULT = 5.0                   # Institutional 5R primary target (T1 = 5R, T2 = 7.5R, T3 = 10R via Target Ladder)
-SL_ATR_MULT = 1.65
+SL_ATR_MULT = 1.25
 TARGET_SL_FROM_ANCHOR = True
 
 # --- 0.7B RISK-TO-REWARD (R:R) ENGINE CONFIGURATION ---
@@ -803,7 +835,7 @@ STOCK_FNO_MAX_STRIKES = 120             # Top N most-liquid stock option strike 
 OPT_MIN_PRICE = 10.0
 OPT_MIN_VOLUME = 5000
 OPT_MIN_DAY_PCT = -15.0                 # Block option anchors if option is already crushed below -15% on the day (None = off)
-OPT_MAX_DAY_PCT = 150.0                 # Block option anchors if option is already spent above +150% intraday (None = off)
+OPT_MAX_DAY_PCT = 35.0                  # Anti-chase cap: blocks exhausted > +35% morning climaxes (e.g. +41%..+46%) while allowing genuine early trend-day breakouts
 STOCK_FNO_BLOCK_AGAINST_SECTOR = True   # In STOCK_FNO / SWING_FNO, block stock options when none of their sectors align and an opposing Sectoral Index is active
 LIVE_QUOTE_FALLBACK_MIN = 3
 SPOT_1M_LOOKBACK_DAYS = 5
@@ -848,11 +880,21 @@ INCEPTION_DELTA_MIN_Z = 0.0             # Informational lifecycle z-score refere
 INCEPTION_SLOPE_PERIOD = 8              # Short-term gap-stitched |Delta| mean period for early rising-slope confirmation
 
 # --- 0.9D OPTION VOLUME INDICATOR ENGINE (PARALLEL SUITE ALONGSIDE |DELTA|) ---
-ENABLE_OPTION_VOLUME_ENGINE = True      # Run institutional volume confirmation & Vol-BB alongside |Delta| (Score /12)
+ENABLE_OPTION_VOLUME_ENGINE = True      # Run institutional volume confirmation & Vol-BB alongside |Delta| + OI (Score /18)
 VOL_BB_PERIOD = 14                      # Volume Bollinger Band period (bars) for option entries
 VOL_BB_STD_MULT = 0.35                  # Early institutional volume expansion multiplier (avoids climax-only volume spikes)
 VOL_BB_MIN_SIGMA = 1.0                  # Floor on Volume std to prevent zero-variance glitches
 ENV_ENABLE_OPTION_VOLUME_ENGINE = "ENABLE_OPTION_VOLUME_ENGINE"
+
+# --- 0.9E OPTION OPEN INTEREST (OI) INDICATOR ENGINE (3RD PARALLEL SUITE -> SCORE /18) ---
+ENABLE_OPTION_OI_ENGINE = True          # Run institutional OI Long-Buildup suite (BB, BB>KC, MACD, OBV, ADX, +DI/-DI -> 0/1/2/3 per indicator, Score /18)
+OI_BB_PERIOD = 14                       # Open Interest Bollinger Band period (bars) for option entries
+OI_BB_STD_MULT = 0.50                   # Institutional OI expansion multiplier above rolling mean
+OI_BB_MIN_SIGMA = 1.0                   # Floor on OI std to prevent zero-variance glitches
+OI_MAX_UNWIND_DAY_PCT = -3.0            # Block option entries & Still-Holding when contract OI is unwinding (< -3% from session open)
+OI_LB_WINDOW = 8                        # Rolling bars for Long-Buildup vs Writer Short-Buildup dominance ratio
+OI_MIN_LB_RATIO = 0.52                  # Require >= 52% of recent positive OI addition to occur on bullish candles (blocks Option Writer Short Buildup traps!)
+ENV_ENABLE_OPTION_OI_ENGINE = "ENABLE_OPTION_OI_ENGINE"
 _RUN_MODE = None                        # Set by run_screener
 
 # --- 0.10 DASHBOARD DISPLAY & FORMATTING ---
@@ -1409,6 +1451,18 @@ def _vol_bb_text(row):
     except Exception:
         return ""
 
+def _oi_bb_text(row):
+    o = row.get("OIBB")
+    if not isinstance(o, dict): return ""
+    try:
+        chg = float(o.get('day_chg_pct', 0.0) or 0.0)
+        chk = "✔" if bool(o.get('ok', True)) else "≈"
+        quad = str(o.get('quad') or "").strip()
+        q_sfx = f", {quad}" if quad else ""
+        return f"OI {chk} {int(round(float(o['oi']))):,} ({chg:+.1f}%, z {float(o['z']):+.1f}{q_sfx})"
+    except Exception:
+        return ""
+
 def _row_sector_pairs(row):
     """Return all (SECTOR_NAME_UPPER, weight) pairs for a stock/option row."""
     raw = row.get("AllSectors")
@@ -1469,8 +1523,8 @@ def _sync_counts_tag(rows_b, rows_r, idx_banner=""):
     return f"Sync({max(1, min(3, int(MIN_SYNC_SCORE or 2)))}/3)"
 
 def _prior_attempts_text(row):
-    """The '↳' line under every row: attempts on the script + Sync(3/3)/Sync(2/3) + Delta-BB & Vol-BB proof."""
-    parts = [p for p in (_prior_attempts_core(row), _sector_sync_text(row), _delta_bb_text(row), _vol_bb_text(row)) if p]
+    """The '↳' line under every row: attempts on the script + Sync(3/3)/Sync(2/3) + Delta-BB & Vol-BB & OI proof."""
+    parts = [p for p in (_prior_attempts_core(row), _sector_sync_text(row), _delta_bb_text(row), _vol_bb_text(row), _oi_bb_text(row)) if p]
     return " | ".join(parts)
 
 def _prior_attempts_core(row):
@@ -1546,8 +1600,8 @@ def _report_legend_text():
     else:
         parts.append(f"R = move ÷ {_gap_lbl}{ATR_BASIS_TF} ATR (also used for Target / SL)")
     parts.append(f"Candles: {int(CANDLE_TF_MIN or 1)}min{' (Heikin-Ashi indicators)' if USE_HEIKIN_ASHI_INDICATORS else ''}")
-    parts.append("Ind Columns (BB, BB>KC, MACD, OBV, ADX, +DI/-DI): 0/1/2 each -> Score /12 when Delta+Volume active (0/1 -> /6 otherwise)")
-    parts.append("↳ = attempts on this script (earlier stopped-out anchors with their prices, current one, Day %)")
+    parts.append("Ind Columns (BB, BB>KC, MACD, OBV, ADX, +DI/-DI): 0/1/2/3 each -> Score /18 when Delta+Volume+OI active (/12 when 2 engines; /6 otherwise)")
+    parts.append("↳ = attempts on this script (earlier stopped-out anchors with their prices, current one, Day %, OI)")
     if _is_option_mode(_RUN_MODE):
         _eng_parts = []
         if ENABLE_OPTION_DELTA_ENGINE:
@@ -1556,6 +1610,8 @@ def _report_legend_text():
             _eng_parts.append(f"Black-Scholes |Δ| ({_dbb_p}-bar {'session-isolated' if ISOLATE_SESSION_BANDS else 'gap-stitched'} |Δ| > Upper BB +{_dbb_s:g}σ)")
         if ENABLE_OPTION_VOLUME_ENGINE:
             _eng_parts.append(f"Volume ({int(VOL_BB_PERIOD)}-bar Vol > Upper BB +{float(VOL_BB_STD_MULT):g}σ)")
+        if ENABLE_OPTION_OI_ENGINE:
+            _eng_parts.append(f"OI ({int(OI_BB_PERIOD)}-bar OI > Upper BB +{float(OI_BB_STD_MULT):g}σ, Long Buildup)")
         parts.append(f"Option Engine Lock 1-3 & BB: {' + '.join(_eng_parts) if _eng_parts else 'NONE (fail-closed)'}")
     return "Legend: " + " | ".join(parts)
 
@@ -1728,15 +1784,19 @@ def _get(url, params=None, retries=None):
 
 def _to_frame(candles):
     if not candles: return None
-    df = pd.DataFrame(candles).iloc[:, :6]
-    df.columns = ['Timestamp', 'Open', 'High', 'Low', 'Close', 'Volume']
+    raw_df = pd.DataFrame(candles)
+    has_oi = raw_df.shape[1] >= 7
+    df = raw_df.iloc[:, :7].copy() if has_oi else raw_df.iloc[:, :6].copy()
+    df.columns = ['Timestamp', 'Open', 'High', 'Low', 'Close', 'Volume', 'OI'] if has_oi else ['Timestamp', 'Open', 'High', 'Low', 'Close', 'Volume']
+    if not has_oi:
+        df['OI'] = 0.0
     ts = df['Timestamp'].astype(str)
     try:
         df['Datetime'] = pd.to_datetime(ts.str.slice(0, 19), format="%Y-%m-%dT%H:%M:%S")
     except ValueError:
         df['Datetime'] = pd.to_datetime(ts, utc=True).dt.tz_convert(IST).dt.tz_localize(None)
-    for c in ('Open', 'High', 'Low', 'Close', 'Volume'):
-        df[c] = df[c].astype(float)
+    for c in ('Open', 'High', 'Low', 'Close', 'Volume', 'OI'):
+        df[c] = pd.to_numeric(df[c], errors='coerce').fillna(0.0).astype(float)
     return df.drop(columns='Timestamp').drop_duplicates(subset='Datetime', keep='last').sort_values('Datetime').reset_index(drop=True)
 
 def _candles(url):
@@ -1789,7 +1849,7 @@ def fetch_quotes(items, batch=None):
         for k, v in data.items():
             key = v.get('instrument_token') or by_ts.get(k)
             if not key and len(b) == 1 and len(data) == 1: key = b[0]['key']
-            if key: out[key] = {'ltp': v.get('last_price') or 0.0, 'vol': v.get('volume') or 0}
+            if key: out[key] = {'ltp': v.get('last_price') or 0.0, 'vol': v.get('volume') or 0, 'oi': v.get('oi') or 0}
         return out
 
     res = {}
@@ -1847,8 +1907,17 @@ def resolve_session(cutoff_dt, explicit_time=False):
     return cutoff_dt, notes
 
 def prepare_master(dfs):
+    parts = []
+    for d in dfs:
+        cols = ['Datetime', 'Open', 'High', 'Low', 'Close', 'Volume']
+        if 'OI' in d.columns:
+            parts.append(d[cols + ['OI']])
+        else:
+            dc = d[cols].copy()
+            dc['OI'] = 0.0
+            parts.append(dc)
     master = (
-        pd.concat([d[['Datetime', 'Open', 'High', 'Low', 'Close', 'Volume']] for d in dfs], ignore_index=True)
+        pd.concat(parts, ignore_index=True)
         .drop_duplicates(subset='Datetime', keep='last')
         .sort_values('Datetime')
         .reset_index(drop=True)
@@ -1861,13 +1930,15 @@ def prepare_master(dfs):
     return master
 
 def _resample_master(master, tf_min, cutoff_dt=None):
-    """Session-aligned OHLCV resampling from 1-minute bars to tf_min (e.g. 3m, 15m).
+    """Session-aligned OHLCV+OI resampling from 1-minute bars to tf_min (e.g. 5m, 15m).
     Stamps every bar with its canonical bucket OPEN timestamp and CloseDt so option/twin/spot align 1-to-1 and unfinished bars never fire."""
     tf = max(1, int(tf_min or 1))
     if master is None or master.empty:
         return master
     if tf <= 1:
         out = master.copy()
+        if 'OI' not in out.columns:
+            out['OI'] = 0.0
         out['CloseDt'] = out['Datetime'] + pd.to_timedelta(1, unit='m')
         return out
     sid = master['SessId'].values
@@ -1887,10 +1958,40 @@ def _resample_master(master, tf_min, cutoff_dt=None):
     lo_vals = np.minimum.reduceat(master['Low'].values.astype(float), starts)
     cl_vals = master['Close'].values[ends].astype(float)
     vol_vals = np.add.reduceat(master['Volume'].values.astype(float), starts)
+    if 'OI' in master.columns:
+        raw_oi = master['OI'].values.astype(float).copy()
+        # Forward-fill isolated 0-tick OI glitches on 1m bars before computing microstructure order-flow
+        if float(np.nanmax(raw_oi)) > 0.0:
+            last_nz_1m = 0.0
+            for k_1m in range(len(raw_oi)):
+                if np.isfinite(raw_oi[k_1m]) and raw_oi[k_1m] > 0.0:
+                    last_nz_1m = raw_oi[k_1m]
+                elif last_nz_1m > 0.0:
+                    raw_oi[k_1m] = last_nz_1m
+        # Exact 1-minute Footprint Microstructure OI Order-Flow: Long Buildup (OI+ on green 1m bars) vs Writer Short Buildup (OI+ on red 1m bars)
+        sess_1m_st = np.zeros(len(raw_oi), dtype=bool)
+        sess_1m_st[0] = True
+        sess_1m_st[1:] = sid[1:] != sid[:-1]
+        doi_1m = np.where(sess_1m_st, 0.0, np.diff(raw_oi, prepend=raw_oi[0]))
+        m_op = master['Open'].values.astype(float)
+        m_cl = master['Close'].values.astype(float)
+        m_prev_cl = np.concatenate(([m_cl[0]], m_cl[:-1]))
+        dpx_1m = np.where(m_cl != m_op, m_cl - m_op, m_cl - m_prev_cl)
+        oi_lb_1m = np.where((doi_1m > 0.0) & (dpx_1m > 0.0), doi_1m, 0.0)
+        oi_sb_1m = np.where((doi_1m > 0.0) & (dpx_1m <= 0.0), doi_1m, 0.0)
+        oi_lb_vals = np.add.reduceat(oi_lb_1m, starts)
+        oi_sb_vals = np.add.reduceat(oi_sb_1m, starts)
+        # OI is a point-in-time state: use bucket-end OI
+        oi_vals = raw_oi[ends].copy()
+    else:
+        oi_vals = np.zeros(len(ends), dtype=float)
+        oi_lb_vals = np.zeros(len(ends), dtype=float)
+        oi_sb_vals = np.zeros(len(ends), dtype=float)
 
     out = pd.DataFrame({
         'Datetime': dt_vals, 'CloseDt': close_dt_vals, 'Open': op_vals, 'High': hi_vals,
-        'Low': lo_vals, 'Close': cl_vals, 'Volume': vol_vals,
+        'Low': lo_vals, 'Close': cl_vals, 'Volume': vol_vals, 'OI': oi_vals,
+        'OI_LB': oi_lb_vals, 'OI_SB': oi_sb_vals,
     })
     if cutoff_dt is not None and not out.empty:
         cut_d = cutoff_dt.date()
@@ -2574,6 +2675,170 @@ def _compute_bs_delta_ohlc(frame, spot_df, strike, exp_dt, is_call, cutoff_dt=No
     return iv_arr, d_o, d_h, d_l, d_c, sig_o, sig_h, sig_l, sig_c
 
 
+def _compute_session_vwap(high, low, close, vol, sess_starts):
+    """Causal session-reset VWAP (falls back cleanly to session TWAP when volume is zero, e.g. spot indices)."""
+    n = len(close)
+    out = np.zeros(n, dtype=float)
+    cum_pv, cum_v, cum_tp, cnt = 0.0, 0.0, 0.0, 0
+    for k in range(n):
+        if k == 0 or (sess_starts is not None and bool(sess_starts[k])):
+            cum_pv, cum_v, cum_tp, cnt = 0.0, 0.0, 0.0, 0
+        tp = (float(high[k]) + float(low[k]) + float(close[k])) / 3.0
+        v_k = float(vol[k]) if (vol is not None and k < len(vol) and np.isfinite(vol[k]) and vol[k] > 0) else 0.0
+        cum_tp += tp
+        cnt += 1
+        if v_k > 0:
+            cum_pv += tp * v_k
+            cum_v += v_k
+        out[k] = (cum_pv / cum_v) if cum_v > 0 else (cum_tp / max(1, cnt))
+    return out
+
+
+def _compute_trend_quality(high, low, close, er_period=None, chop_period=None, r2_period=None):
+    """Causal Institutional Anti-Choppy & Trend-Smoothness Engine (zero lookahead):
+    - Choppiness Index (CHOP, 0..100): > 61.8 = pure sideways chop; < 55.0 = true directional trend.
+    - Kaufman Efficiency Ratio (ER, 0..1): ~0.0 = whipsaw noise; >= 0.36 = clean directional trend.
+    - Linear Regression R^2 (0..1): separates smooth multi-bar trends (>=0.56) from 1-bar spike bull traps & erratic chop (<0.45)."""
+    n = len(close)
+    ep = max(3, int(er_period or REGIME_ER_PERIOD or 10))
+    cp = max(4, int(chop_period or REGIME_CHOP_PERIOD or 14))
+    rp = max(5, int(r2_period or REGIME_R2_PERIOD or 10))
+    h = np.asarray(high, dtype=float)
+    l = np.asarray(low, dtype=float)
+    c = np.asarray(close, dtype=float)
+    er = np.full(n, 0.5, dtype=float)
+    chop = np.full(n, 50.0, dtype=float)
+    r2 = np.full(n, 0.5, dtype=float)
+    if n < 3:
+        return chop, er, r2
+    tr = np.maximum(h - l, 0.0)
+    tr[1:] = np.maximum(tr[1:], np.maximum(np.abs(h[1:] - c[:-1]), np.abs(l[1:] - c[:-1])))
+    abs_dc = np.abs(np.diff(c, prepend=c[0]))
+    abs_dc[0] = 0.0
+    log_cp = math.log10(float(cp))
+    for k in range(n):
+        # 1. Kaufman Efficiency Ratio
+        w_e = min(k, ep)
+        if w_e >= 3:
+            net_m = abs(c[k] - c[k - w_e])
+            path_m = float(np.sum(abs_dc[k - w_e + 1:k + 1]))
+            er[k] = (net_m / path_m) if path_m > 1e-12 else 0.0
+        # 2. Choppiness Index
+        w_c = min(k + 1, cp)
+        if w_c >= 4:
+            st = k - w_c + 1
+            sum_tr = float(np.sum(tr[st:k + 1]))
+            span = float(np.max(h[st:k + 1]) - np.min(l[st:k + 1]))
+            if span > 1e-12 and sum_tr > 0.0:
+                ratio = max(1.0, sum_tr / span)
+                denom = math.log10(float(w_c)) if w_c < cp else log_cp
+                chop[k] = min(100.0, max(0.0, 100.0 * math.log10(ratio) / max(denom, 1e-6)))
+            else:
+                chop[k] = 100.0
+        # 3. Rolling Linear Regression R^2 (exact closed-form Pearson r^2 over w_r bars)
+        w_r = min(k + 1, rp)
+        if w_r >= 5:
+            st_r = k - w_r + 1
+            xm = 0.5 * (w_r - 1)
+            ym = 0.0
+            for j in range(w_r):
+                ym += float(c[st_r + j])
+            ym /= float(w_r)
+            sxx = 0.0; syy = 0.0; sxy = 0.0
+            for j in range(w_r):
+                dx = j - xm
+                dy = float(c[st_r + j]) - ym
+                sxx += dx * dx
+                syy += dy * dy
+                sxy += dx * dy
+            if sxx > 1e-12 and syy > 1e-12:
+                r_corr = sxy / math.sqrt(sxx * syy)
+                r2[k] = min(1.0, max(0.0, r_corr * r_corr))
+            else:
+                r2[k] = 0.0
+    return chop, er, r2
+
+
+def _compute_htf_trend_context(high, low, close, mult=3):
+    """Causal Higher-Timeframe (3x bar) trend & chop context (15m for 5m intraday / 45m for 15m swing).
+    Uses ONLY bars up to index k (zero lookahead) so micro-bounces inside HTF chop are hard-blocked."""
+    n = len(close)
+    m = max(2, int(mult or 3))
+    if n < m * 3:
+        return None
+    h = np.asarray(high, dtype=float)
+    l = np.asarray(low, dtype=float)
+    c = np.asarray(close, dtype=float)
+    n_b = (n + m - 1) // m
+    bh = np.zeros(n_b, dtype=float)
+    bl = np.zeros(n_b, dtype=float)
+    bc = np.zeros(n_b, dtype=float)
+    for b in range(n_b):
+        s = b * m
+        e = min(n, s + m)
+        bh[b] = float(np.max(h[s:e]))
+        bl[b] = float(np.min(l[s:e]))
+        bc[b] = float(c[e - 1])
+    b_ema5 = _ewm(bc, 2.0 / 6.0)
+    b_ema13 = _ewm(bc, 2.0 / 14.0)
+    b_chop, b_er, b_r2 = _compute_trend_quality(bh, bl, bc, er_period=6, chop_period=8, r2_period=6)
+    # Map causally to every lower-TF bar k using ONLY the completed prior HTF bucket plus live bar k's close!
+    out_c = np.zeros(n, dtype=float)
+    out_e5 = np.zeros(n, dtype=float)
+    out_e13 = np.zeros(n, dtype=float)
+    out_chop = np.full(n, 50.0, dtype=float)
+    out_r2 = np.full(n, 0.5, dtype=float)
+    for k in range(n):
+        b = k // m
+        # At bar k, use completed bucket (b-1) for HTF chop/EMA when k is mid-bucket (strict zero lookahead!)
+        use_b = b if ((k + 1) % m == 0 or b == 0) else (b - 1)
+        out_c[k] = float(c[k])
+        out_e5[k] = float(b_ema5[use_b])
+        out_e13[k] = float(b_ema13[use_b])
+        out_chop[k] = float(b_chop[use_b])
+        out_r2[k] = float(b_r2[use_b])
+    return {'close': out_c, 'ema5': out_e5, 'ema13': out_e13, 'chop': out_chop, 'r2': out_r2}
+
+
+def _build_spot_regime_context(frame, spot_df, is_call, sess_starts, cutoff_dt=None):
+    """Align underlying spot OHLC + session VWAP/TWAP + Anti-Chop (CHOP/ER/R^2) onto option bar timeline."""
+    if spot_df is None or spot_df.empty:
+        return None
+    spot_rs = _resample_master(spot_df, CANDLE_TF_MIN, cutoff_dt=cutoff_dt) if int(CANDLE_TF_MIN or 1) > 1 else spot_df
+    if spot_rs is None or spot_rs.empty:
+        spot_rs = spot_df
+    s_dt = spot_rs['Datetime'].values
+    s_o = spot_rs['Open'].values.astype(float)
+    s_h = spot_rs['High'].values.astype(float)
+    s_l = spot_rs['Low'].values.astype(float)
+    s_c = spot_rs['Close'].values.astype(float)
+    s_v = spot_rs['Volume'].values.astype(float) if 'Volume' in spot_rs.columns else np.zeros(len(s_c), dtype=float)
+    raw_pos = np.searchsorted(s_dt, frame['Datetime'].values, side='right') - 1
+    has_spot = raw_pos >= 0
+    pos = np.clip(raw_pos, 0, len(s_c) - 1)
+    sp_o = np.where(has_spot, s_o[pos], np.nan)
+    sp_h = np.where(has_spot, s_h[pos], np.nan)
+    sp_l = np.where(has_spot, s_l[pos], np.nan)
+    sp_c = np.where(has_spot, s_c[pos], np.nan)
+    sp_v = np.where(has_spot, s_v[pos], 0.0)
+    valid_idx = np.flatnonzero(np.isfinite(sp_c))
+    if len(valid_idx) == 0:
+        return None
+    first_v = int(valid_idx[0])
+    for k in range(first_v):
+        sp_o[k], sp_h[k], sp_l[k], sp_c[k] = sp_o[first_v], sp_h[first_v], sp_l[first_v], sp_c[first_v]
+    for k in range(first_v + 1, len(sp_c)):
+        if not np.isfinite(sp_c[k]):
+            sp_o[k], sp_h[k], sp_l[k], sp_c[k] = sp_o[k - 1], sp_h[k - 1], sp_l[k - 1], sp_c[k - 1]
+    sp_vwap = _compute_session_vwap(sp_h, sp_l, sp_c, sp_v, sess_starts)
+    sp_chop, sp_er, sp_r2 = _compute_trend_quality(sp_h, sp_l, sp_c)
+    return {
+        'open': sp_o, 'close': sp_c, 'high': sp_h, 'low': sp_l, 'vwap': sp_vwap,
+        'chop': sp_chop, 'er': sp_er, 'r2': sp_r2,
+        'is_call': bool(is_call),
+    }
+
+
 def calc_implied_volatility(price, S, K, T, r=0.065, is_call=True):
     intrinsic = max(0.0, S - K) if is_call else max(0.0, K - S)
     if price <= intrinsic or price <= 0.05 or S <= 0 or K <= 0 or T <= 0:
@@ -3075,6 +3340,211 @@ def _build_option_volume_engine(vol, sess_starts, sid, close=None, open_=None):
         'vol_bb': _build_volume_bb_gate(v_arr, sid),
     }
 
+
+def _closed_oi_bb_gate(reason):
+    return {'required': False, 'available': False, 'reason': str(reason or "OI BB unavailable")}
+
+
+def _build_oi_bb_gate(oi, sid, sess_starts=None, close=None, open_=None, oi_lb=None, oi_sb=None, high=None, low=None):
+    """Rolling Open Interest Bollinger Band + 4-Quadrant Institutional Footprint Flow Engine (zero lookahead):
+    Uses exact 1-minute microstructure OI_LB (OI+ on green 1m bars) vs OI_SB (OI+ on red 1m bars) when resampled from 1m,
+    and falls back to CLV-weighted candle absorption when given direct higher-TF bars, so Option Writer Short Buildup
+    hidden inside slightly green 5m/15m candles is hard-blocked instead of mistaken for bullish Long Buildup."""
+    o_arr = np.asarray(oi, dtype=float)
+    n = len(o_arr)
+    if n == 0 or not np.isfinite(o_arr).any() or float(np.nanmax(o_arr)) <= 0.0:
+        return _closed_oi_bb_gate("OI series unavailable")
+    o_arr = np.nan_to_num(o_arr, nan=0.0, posinf=0.0, neginf=0.0)
+    period = max(2, int(OI_BB_PERIOD or 14))
+    std_mult = float(OI_BB_STD_MULT)
+    min_sig = max(1e-6, float(OI_BB_MIN_SIGMA or 1.0))
+    min_p = min(period, _scaled_warmup_bars())
+    if ISOLATE_SESSION_BANDS:
+        grp = pd.DataFrame({'o': o_arr, 'sid': sid}).groupby('sid')['o']
+        o_mean = grp.transform(lambda x: x.rolling(period, min_periods=min_p).mean()).values
+        o_std = grp.transform(lambda x: x.rolling(period, min_periods=min_p).std(ddof=0)).values
+    else:
+        s_o = pd.Series(o_arr)
+        o_mean = s_o.rolling(period, min_periods=min_p).mean().values
+        o_std = s_o.rolling(period, min_periods=min_p).std(ddof=0).values
+    bar_chg = np.diff(o_arr, prepend=o_arr[0])
+    if sess_starts is not None and len(sess_starts) == n:
+        bar_chg = np.where(sess_starts, 0.0, bar_chg)
+    # 4-Quadrant Institutional OI Flow & Rolling Long-Buildup Dominance Ratio
+    px_c = np.asarray(close, dtype=float) if (close is not None and len(close) == n) else None
+    px_o = np.asarray(open_, dtype=float) if (open_ is not None and len(open_) == n) else None
+    px_h = np.asarray(high, dtype=float) if (high is not None and len(high) == n) else None
+    px_l = np.asarray(low, dtype=float) if (low is not None and len(low) == n) else None
+    fp_lb = np.asarray(oi_lb, dtype=float) if (oi_lb is not None and len(oi_lb) == n) else None
+    fp_sb = np.asarray(oi_sb, dtype=float) if (oi_sb is not None and len(oi_sb) == n) else None
+    has_fp = bool(fp_lb is not None and fp_sb is not None and float(np.nansum(fp_lb) + np.nansum(fp_sb)) > 0.0)
+    lb_add = np.zeros(n, dtype=float)
+    sb_add = np.zeros(n, dtype=float)
+    quad = ["LB"] * n
+    for k in range(n):
+        doi = float(bar_chg[k])
+        if px_c is not None:
+            if px_o is not None and float(px_c[k]) != float(px_o[k]):
+                dpx = float(px_c[k]) - float(px_o[k])
+            elif k > 0:
+                dpx = float(px_c[k]) - float(px_c[k - 1])
+            else:
+                dpx = 0.0
+        else:
+            dpx = 1.0
+        if has_fp and (float(fp_lb[k]) + float(fp_sb[k])) > 1e-6:
+            f_lb = max(0.0, float(fp_lb[k]))
+            f_sb = max(0.0, float(fp_sb[k]))
+            lb_add[k] = f_lb
+            sb_add[k] = f_sb
+            if f_sb > f_lb * 1.10:
+                quad[k] = "SB"
+            elif doi < 0.0:
+                quad[k] = "SC" if dpx > 0.0 else "LU"
+            else:
+                quad[k] = "LB"
+        elif doi >= 0.0 and dpx > 0.0:
+            # Fallback for non-1m frames: split OI by CLV if heavy upper rejection wick reveals option-writer absorption
+            if doi > 0.0 and px_h is not None and px_l is not None and (float(px_h[k]) - float(px_l[k])) > 1e-6:
+                clv_k = max(0.0, min(1.0, (float(px_c[k]) - float(px_l[k])) / (float(px_h[k]) - float(px_l[k]))))
+                if clv_k < 0.58:
+                    lb_add[k] = doi * clv_k
+                    sb_add[k] = doi * (1.0 - clv_k)
+                    quad[k] = "SB" if clv_k < 0.45 else "LB"
+                else:
+                    lb_add[k] = doi
+                    quad[k] = "LB"
+            else:
+                lb_add[k] = doi
+                quad[k] = "LB"
+        elif doi > 0.0 and dpx <= 0.0:
+            quad[k] = "SB"
+            sb_add[k] = doi
+        elif doi < 0.0 and dpx > 0.0:
+            quad[k] = "SC"
+        else:
+            quad[k] = "LU"
+    lb_w = max(3, int(OI_LB_WINDOW or 8))
+    lb_ratio = np.full(n, 0.5, dtype=float)
+    lb_net = np.zeros(n, dtype=float)
+    for k in range(n):
+        st = max(0, k - lb_w + 1)
+        if sess_starts is not None:
+            for j in range(k, st - 1, -1):
+                if bool(sess_starts[j]):
+                    st = j
+                    break
+        ls = float(np.sum(lb_add[st:k + 1]))
+        ss = float(np.sum(sb_add[st:k + 1]))
+        tot_add = ls + ss
+        lb_net[k] = ls - ss
+        lb_ratio[k] = (ls / tot_add) if tot_add > 1e-6 else (1.0 if quad[k] == "LB" else 0.5)
+    # Session open OI reference for intraday OI % buildup / unwinding check
+    day_chg_pct = np.zeros(n, dtype=float)
+    sess_open_oi = 0.0
+    for k in range(n):
+        if k == 0 or (sess_starts is not None and bool(sess_starts[k])):
+            sess_open_oi = o_arr[k] if o_arr[k] > 0.0 else 0.0
+        elif sess_open_oi <= 0.0 and o_arr[k] > 0.0:
+            sess_open_oi = o_arr[k]
+        if sess_open_oi > 0.0 and o_arr[k] > 0.0:
+            day_chg_pct[k] = ((o_arr[k] - sess_open_oi) / sess_open_oi) * 100.0
+    min_lb = float(OI_MIN_LB_RATIO or 0.52)
+    with np.errstate(all='ignore'):
+        sd_eff = np.maximum(o_std, min_sig)
+        upper = o_mean + std_mult * sd_eff
+        z = (o_arr - o_mean) / sd_eff
+        ok_bull = np.isfinite(upper) & np.isfinite(o_arr) & (o_arr > upper) & (bar_chg >= 0.0) & (lb_ratio >= min_lb)
+    return {
+        'required': True, 'available': True,
+        'oi': o_arr, 'mean': o_mean, 'upper': upper, 'z': z,
+        'bar_chg': bar_chg, 'day_chg_pct': day_chg_pct,
+        'lb_ratio': lb_ratio, 'lb_net': lb_net, 'quad': quad,
+        'ok_bull': ok_bull,
+    }
+
+
+def _oi_bb_pass(gate, i):
+    if not gate or not gate.get('available'):
+        return False, str((gate or {}).get('reason') or "OI BB unavailable")
+    ok = gate['ok_bull']
+    if i < len(ok) and bool(ok[i]):
+        return True, ""
+    if i < len(gate['oi']):
+        lbr = gate.get('lb_ratio')
+        if lbr is not None and i < len(lbr) and float(lbr[i]) < float(OI_MIN_LB_RATIO or 0.52):
+            return False, f"OI Writer Short Buildup (LB {float(lbr[i])*100:.0f}%)"
+        if np.isfinite(gate['upper'][i]):
+            return False, f"OI {int(round(float(gate['oi'][i]))):,} <= Upper BB {int(round(float(gate['upper'][i]))):,}"
+    return False, "OI BB warming up"
+
+
+def _oi_bb_snapshot(gate, i):
+    if not gate or not gate.get('available') or i >= len(gate['oi']):
+        return None
+    q_arr = gate.get('quad')
+    lbr = gate.get('lb_ratio')
+    return {
+        'oi': float(gate['oi'][i]),
+        'mean': float(gate['mean'][i]),
+        'upper': float(gate['upper'][i]),
+        'z': float(gate['z'][i]),
+        'day_chg_pct': float(gate['day_chg_pct'][i]),
+        'lb_ratio': float(lbr[i]) if (lbr is not None and i < len(lbr)) else 1.0,
+        'quad': str(q_arr[i]) if (q_arr is not None and i < len(q_arr)) else "LB",
+        'ok': bool(gate['ok_bull'][i]),
+    }
+
+
+def _oi_block_reason(oi_blocks, dt_1m, target_dt=None, swing_mode=False):
+    if not oi_blocks: return ""
+    last_i, last_why = oi_blocks[-1]
+    last_t = _format_block_ts(dt_1m, last_i, target_dt=target_dt, swing_mode=swing_mode)
+    return f"OI Gate: {last_why} ({len(oi_blocks)}x, last {last_t})"
+
+
+def _build_option_oi_engine(oi, sess_starts, sid, close=None, open_=None, oi_lb=None, oi_sb=None, high=None, low=None):
+    """3rd Parallel Institutional Engine on Option Open Interest (OI):
+    Lock 1 (OI-BB / OI-KC), Lock 2 (OI-MACD / OI-ADX / OI-+DI/-DI / Price-Signed OI-OBV Long Buildup),
+    Lock 3 (OI Kinetic Shock), and 1m-Footprint 4-Quadrant Long-Buildup vs Writer Short-Buildup detection."""
+    o_arr = np.asarray(oi, dtype=float)
+    n = len(o_arr)
+    if n == 0 or not np.isfinite(o_arr).any() or float(np.nanmax(o_arr)) <= 0.0:
+        return {'available': False, 'reason': 'option OI unavailable'}
+    o_arr = np.nan_to_num(o_arr, nan=0.0, posinf=0.0, neginf=0.0)
+    oi_sess = sess_starts if ISOLATE_SESSION_BANDS else np.zeros(n, dtype=bool)
+    if not ISOLATE_SESSION_BANDS:
+        oi_sess[0] = True
+    oi_tr = np.abs(np.diff(o_arr, prepend=o_arr[0]))
+    oi_tr = np.where(oi_sess, 0.0, oi_tr)
+    min_bb = min(PRICE_BB_PERIOD, max(1, int(ROLLING_MIN_PERIODS or 1)))
+    min_kc = min(PRICE_KC_PERIOD, max(1, int(ROLLING_MIN_PERIODS or 1)))
+    if ISOLATE_SESSION_BANDS:
+        df_o = pd.DataFrame({'o': o_arr, 'tr': oi_tr, 'sid': sid}).groupby('sid')
+        sma_bb = df_o['o'].transform(lambda x: x.rolling(PRICE_BB_PERIOD, min_periods=min_bb).mean()).values
+        std_bb = df_o['o'].transform(lambda x: x.rolling(PRICE_BB_PERIOD, min_periods=min_bb).std(ddof=0)).values
+        sma_kc = df_o['o'].transform(lambda x: x.rolling(PRICE_KC_PERIOD, min_periods=min_kc).mean()).values
+        atr_kc = df_o['tr'].transform(lambda x: x.rolling(PRICE_KC_PERIOD, min_periods=min_kc).mean()).values
+    else:
+        s_o = pd.Series(o_arr)
+        s_tr = pd.Series(oi_tr)
+        sma_bb = s_o.rolling(PRICE_BB_PERIOD, min_periods=min_bb).mean().values
+        std_bb = s_o.rolling(PRICE_BB_PERIOD, min_periods=min_bb).std(ddof=0).values
+        sma_kc = s_o.rolling(PRICE_KC_PERIOD, min_periods=min_kc).mean().values
+        atr_kc = s_tr.rolling(PRICE_KC_PERIOD, min_periods=min_kc).mean().values
+    # For OI-OBV, pass OI delta magnitude weighted by real option price direction -> genuine Institutional Long Buildup flow!
+    oi_flow_vol = np.maximum(np.abs(np.diff(o_arr, prepend=o_arr[0])), 1.0)
+    return {
+        'available': True,
+        'oi': o_arr,
+        'kin': _evaluate_kinetic_arrays(o_arr, o_arr, o_arr, o_arr, oi_flow_vol, oi_sess, sid, obv_close=close, obv_open=open_),
+        'bb_upper': sma_bb + PRICE_BB_STD_MULT * std_bb,
+        'bb_lower': sma_bb - PRICE_BB_STD_MULT * std_bb,
+        'kc_upper': sma_kc + PRICE_KC_ATR_MULT * atr_kc,
+        'kc_lower': sma_kc - PRICE_KC_ATR_MULT * atr_kc,
+        'oi_bb': _build_oi_bb_gate(o_arr, sid, sess_starts=sess_starts, close=close, open_=open_, oi_lb=oi_lb, oi_sb=oi_sb, high=high, low=low),
+    }
+
 def _evaluate_iv_arrays(iv, sess_starts, sid):
     n = len(iv)
     # Reset IV smoothing at session boundaries so yesterday's IV never leaks into today's open
@@ -3325,33 +3795,53 @@ def _to_heikin_ashi_ohlc(o, h, l, c, sess_starts=None):
 
 def calculate_indicator_scores(S, idx, direction, is_option=False):
     """Current-candle, direction-checked scores for 6 indicators: BB, BB>KC, MACD, OBV, ADX, +DI/-DI.
-    - Both Delta & Volume enabled (options): each column is 0/1/2, Total out of 12.
-    - Single engine (Delta-only, Volume-only, Stocks, Sectoral Indices): each column is 0/1, Total out of 6."""
+    - 3 Engines active (Options with Delta + Volume + OI): each column is 0/1/2/3, Total out of 18.
+    - 2 Engines active (Options with Delta + Volume, or OI unavailable): each column is 0/1/2, Total out of 12.
+    - 1 Engine active (Stocks, Sectoral Indices, or single-engine option): each column is 0/1, Total out of 6."""
     is_bull = (str(direction or "BULL").upper() != "BEAR")
     kin = S['kin']
     ic = S['ind_close'][idx] if S.get('ind_close') is not None else S['close'][idx]
     bb_u, bb_l = S['bb_upper'][idx], S['bb_lower'][idx]
     kc_u, kc_l = S['kc_upper'][idx], S['kc_lower'][idx]
 
-    both_opt = bool(is_option and ENABLE_OPTION_DELTA_ENGINE and ENABLE_OPTION_VOLUME_ENGINE)
+    use_delta = bool(is_option and ENABLE_OPTION_DELTA_ENGINE)
     vol_eng = S.get('vol_engine') if (is_option and ENABLE_OPTION_VOLUME_ENGINE) else None
     has_vol = bool(vol_eng and vol_eng.get('available'))
+    oi_eng = S.get('oi_engine') if (is_option and ENABLE_OPTION_OI_ENGINE) else None
+    has_oi = bool(oi_eng and oi_eng.get('available'))
 
-    # 1. BB
-    if is_option and ENABLE_OPTION_DELTA_ENGINE:
+    # Count distinct active engines for MaxCol (1, 2, or 3 -> Max 6, 12, or 18)
+    add_vol = bool(is_option and use_delta and ENABLE_OPTION_VOLUME_ENGINE and has_vol)
+    add_oi = bool(is_option and ENABLE_OPTION_OI_ENGINE and has_oi)
+    n_engines = 1 + (1 if add_vol else 0) + (1 if add_oi else 0)
+
+    # 1. BB (Price/Delta + Volume + OI)
+    if use_delta:
         d_bb = 1 if _delta_bb_pass(S.get('delta_bb'), idx, "BULL" if is_bull else "BEAR")[0] else 0
     elif is_option and not ENABLE_OPTION_DELTA_ENGINE:
         d_bb = 1 if (has_vol and _vol_bb_pass(vol_eng.get('vol_bb'), idx)[0]) else 0
     else:
         d_bb = (1 if (np.isfinite(bb_u) and ic > bb_u) else 0) if is_bull else (1 if (np.isfinite(bb_l) and ic < bb_l) else 0)
-    v_bb = (1 if (both_opt and has_vol and _vol_bb_pass(vol_eng.get('vol_bb'), idx)[0]) else 0)
+    v_bb = 1 if (add_vol and _vol_bb_pass(vol_eng.get('vol_bb'), idx)[0]) else 0
+    o_bb = 1 if (add_oi and _oi_bb_pass(oi_eng.get('oi_bb'), idx)[0]) else 0
 
-    # 2. BB > KC
+    # 2. BB > KC (Price/Delta + Volume + OI)
+    # Guard OI indicators against Option Writer Short Buildup (when OI rises on red rejection candles!)
+    oi_lb_ok = True
+    if add_oi:
+        _o_gate = oi_eng.get('oi_bb') or {}
+        _lbr_a = _o_gate.get('lb_ratio')
+        if _lbr_a is not None and idx < len(_lbr_a) and float(_lbr_a[idx]) < float(OI_MIN_LB_RATIO or 0.52):
+            oi_lb_ok = False
     d_bbkc = 1 if ((bb_u > kc_u or (ic > bb_u and ic > kc_u)) if is_bull else (bb_l < kc_l or (ic < bb_l and ic < kc_l))) else 0
     v_bbkc = 0
-    if both_opt and has_vol:
+    if add_vol:
         vv, vbu, vku = float(vol_eng['vol'][idx]), float(vol_eng['bb_upper'][idx]), float(vol_eng['kc_upper'][idx])
         v_bbkc = 1 if (vbu > vku or (vv > vbu and vv > vku)) else 0
+    o_bbkc = 0
+    if add_oi and oi_lb_ok:
+        ov, obu, oku = float(oi_eng['oi'][idx]), float(oi_eng['bb_upper'][idx]), float(oi_eng['kc_upper'][idx])
+        o_bbkc = 1 if (obu > oku or (ov > obu and ov > oku)) else 0
 
     def _kin_flags(k, bull_side):
         h_, hm, hs = k['hist'][idx], k['h_mean'][idx], k['h_std'][idx]
@@ -3372,22 +3862,27 @@ def calculate_indicator_scores(S, idx, direction, is_option=False):
         return f_macd, f_obv, f_adx, f_di
 
     d_macd, d_obv, d_adx, d_di = _kin_flags(kin, is_bull)
-    if both_opt and has_vol:
+    if add_vol:
         v_macd, v_obv, v_adx, v_di = _kin_flags(vol_eng['kin'], True)
     else:
         v_macd = v_obv = v_adx = v_di = 0
+    if add_oi and oi_lb_ok:
+        o_macd, o_obv, o_adx, o_di = _kin_flags(oi_eng['kin'], True)
+    else:
+        o_macd = o_obv = o_adx = o_di = 0
 
-    s_bb   = d_bb + v_bb
-    s_bbkc = d_bbkc + v_bbkc
-    s_macd = d_macd + v_macd
-    s_obv  = d_obv + v_obv
-    s_adx  = d_adx + v_adx
-    s_di   = d_di + v_di
+    s_bb   = d_bb + v_bb + o_bb
+    s_bbkc = d_bbkc + v_bbkc + o_bbkc
+    s_macd = d_macd + v_macd + o_macd
+    s_obv  = d_obv + v_obv + o_obv
+    s_adx  = d_adx + v_adx + o_adx
+    s_di   = d_di + v_di + o_di
     total  = s_bb + s_bbkc + s_macd + s_obv + s_adx + s_di
-    max_s  = 12 if both_opt else 6
+    oi_tot = o_bb + o_bbkc + o_macd + o_obv + o_adx + o_di
+    max_s  = 6 * n_engines
     return {
         'BB': s_bb, 'BB_KC': s_bbkc, 'MACD': s_macd, 'OBV': s_obv, 'ADX': s_adx, 'DI': s_di,
-        'Total': total, 'Max': max_s, 'MaxCol': 2 if both_opt else 1,
+        'Total': total, 'Max': max_s, 'MaxCol': n_engines, 'OIScore': oi_tot,
     }
 
 def evaluate_anchor_tripwire(
@@ -3396,7 +3891,8 @@ def evaluate_anchor_tripwire(
     iv_kin=None, is_option=False, delta_gate=None, day_ref=0.0,
     day_open_ref=0.0, ind_close=None, live_delta=None, delta_base_atr=None,
     inception_gate=None, is_expiry_day=False, swing_mode=False, target_dt=None,
-    vol_engine=None, bar_open=None, bar_high=None, bar_low=None
+    vol_engine=None, oi_engine=None, bar_open=None, bar_high=None, bar_low=None,
+    spot_ctx=None, bar_vol=None, sess_starts=None
 ):
     n = len(close) if end is None else min(int(end), len(close))
     if scan_start >= n:
@@ -3416,7 +3912,7 @@ def evaluate_anchor_tripwire(
     survived_anchor = None
     last_killed_info = {'dir': 'NONE', 'anchor_time': '-', 'anchor_price': 0.0, 'killed_time': '-', 'killed_price': 0.0, 'reason': 'Failed Kinetic Alignment'}
     kills, warzone_kills, consec_losses = [], 0, 0
-    delta_blocks, inception_blocks, iv_blocks, vol_blocks = [], [], [], []
+    delta_blocks, inception_blocks, iv_blocks, vol_blocks, oi_blocks = [], [], [], [], []
     last_kill_was_win = False
 
     def _vol_engine_entry_check(idx_i, is_win_reanc):
@@ -3425,9 +3921,6 @@ def evaluate_anchor_tripwire(
         if not vol_engine.get('available'):
             return False, str(vol_engine.get('reason') or "volume engine unavailable"), None
         v_val = float(vol_engine['vol'][idx_i])
-        v_bb_u = float(vol_engine['bb_upper'][idx_i])
-        v_kc_u = float(vol_engine['kc_upper'][idx_i])
-        v_bb_kc_fire = (v_bb_u > v_kc_u) or (v_val > v_bb_u and v_val > v_kc_u)
         v_bb_gate = vol_engine.get('vol_bb')
         v_bb_ok, v_bb_why = _vol_bb_pass(v_bb_gate, idx_i)
         v_mean = (
@@ -3435,31 +3928,117 @@ def evaluate_anchor_tripwire(
             if (v_bb_gate and v_bb_gate.get('available') and idx_i < len(v_bb_gate.get('mean', [])))
             else 0.0
         )
-        # Institutional Volume Ignition: triggers early when volume expands above Vol-BB, 1.15x rolling mean, or BB>KC
-        vol_ignition = bool(v_bb_ok or (np.isfinite(v_mean) and v_mean > 0 and v_val >= 1.15 * v_mean) or v_bb_kc_fire)
-        if not vol_ignition:
-            return False, (v_bb_why or "Vol Ignition fail"), None
+        # Strict Institutional Volume Ignition: NEVER allow shrinking/below-average volume (z <= 0) to pass!
+        # Allows: (a) fresh Vol-BB / surge ignition, OR (b) sustained above-mean volume with rising Vol-OBV flow
+        # so multi-bar institutional trends aren't strangled after the rolling 14-bar mean catches up.
+        _min_v_mult = 1.03 if swing_mode else 1.05
+        _strong_v_mult = 1.25 if swing_mode else 1.35
         v_kin = vol_engine['kin']
         (_, _, _, v_r_bear, v_bull_struct, _, _, _) = get_kinetics(v_kin, idx_i)
         v_obv = float(v_kin['obv'][idx_i])
         v_obv_mean = float(v_kin['o_mean'][idx_i])
         v_vel_obv = float(v_kin['vel_obv'][idx_i])
         flow_ok = bool(v_bull_struct or (np.isfinite(v_obv_mean) and v_obv > v_obv_mean) or v_vel_obv > 0)
+        sustained_flow = bool(np.isfinite(v_obv_mean) and v_obv > v_obv_mean and v_vel_obv > 0)
+        above_mean_ok = bool(np.isfinite(v_mean) and v_mean > 0 and v_val >= _min_v_mult * v_mean)
+        vol_ignition = bool(above_mean_ok and (v_bb_ok or v_val >= _strong_v_mult * v_mean or sustained_flow))
+        if not vol_ignition:
+            return False, (v_bb_why or f"Weak Vol ({v_val:,.0f} < {_min_v_mult:.2f}x mean {v_mean:,.0f})"), None
         if not flow_ok:
             return False, "Vol Flow/OBV fail", None
         if v_r_bear:
             return False, "Vol Warzone Bear", None
         return True, "", _vol_bb_snapshot(v_bb_gate, idx_i)
 
-    # Precompute vectorized Institutional Trend Regime EMAs (both option/price and directional signal series)
+    def _oi_engine_entry_check(idx_i, is_win_reanc):
+        """3rd Institutional Engine: Open Interest Long-Buildup Confirmation (blocks OI unwinding / short-covering traps)."""
+        if not (is_option and ENABLE_OPTION_OI_ENGINE and oi_engine is not None and oi_engine.get('available')):
+            return True, "", None
+        o_bb_gate = oi_engine.get('oi_bb')
+        if not (o_bb_gate and o_bb_gate.get('available') and idx_i < len(o_bb_gate['oi'])):
+            return True, "", None
+        o_val = float(o_bb_gate['oi'][idx_i])
+        o_mean = float(o_bb_gate['mean'][idx_i])
+        o_bchg = float(o_bb_gate['bar_chg'][idx_i])
+        o_dchg = float(o_bb_gate['day_chg_pct'][idx_i])
+        o_lbr_arr = o_bb_gate.get('lb_ratio')
+        o_lbr = float(o_lbr_arr[idx_i]) if (o_lbr_arr is not None and idx_i < len(o_lbr_arr)) else 1.0
+        o_q_arr = o_bb_gate.get('quad')
+        o_quad = str(o_q_arr[idx_i]) if (o_q_arr is not None and idx_i < len(o_q_arr)) else "LB"
+        o_bb_ok, _ = _oi_bb_pass(o_bb_gate, idx_i)
+        # Hard-block Option Writer Resistance (Short Buildup: OI surging on red rejection bars!)
+        min_lb = float(OI_MIN_LB_RATIO or 0.52)
+        if o_lbr < min_lb or o_quad == "SB":
+            return False, f"OI Writer Short Buildup ({o_quad}, LB {o_lbr*100:.0f}% < {min_lb*100:.0f}%)", None
+        # Hard-block OI unwinding / short-covering traps & negative-OI drift where OI is draining while option spikes
+        max_unwind = float(OI_MAX_UNWIND_DAY_PCT if OI_MAX_UNWIND_DAY_PCT is not None else -3.0)
+        if o_dchg < max_unwind:
+            return False, f"OI Unwinding ({o_dchg:+.1f}% < {max_unwind:+.1f}%)", None
+        if o_dchg < 0.0 and (not o_bb_ok or o_dchg < -0.25):
+            return False, f"OI Below Session Open ({o_dchg:+.2f}%)", None
+        if np.isfinite(o_mean) and o_mean > 0 and o_val < o_mean and o_bchg <= 0.0:
+            return False, f"OI Shrinking ({int(round(o_val)):,} < mean {int(round(o_mean)):,})", None
+        oi_expanding = bool(o_bb_ok or (np.isfinite(o_mean) and o_val >= o_mean and o_bchg >= 0.0) or o_bchg > 0.0)
+        if not oi_expanding:
+            return False, f"OI Flat/Weak ({int(round(o_val)):,})", None
+        o_kin = oi_engine['kin']
+        (_, _, _, o_r_bear, o_bull_struct, _, _, _) = get_kinetics(o_kin, idx_i)
+        if o_r_bear:
+            return False, "OI Warzone Unwinding", None
+        o_obv = float(o_kin['obv'][idx_i])
+        o_obv_mean = float(o_kin['o_mean'][idx_i])
+        o_vel_obv = float(o_kin['vel_obv'][idx_i])
+        o_hist = float(o_kin['hist'][idx_i])
+        oi_flow_ok = bool(o_bull_struct or (np.isfinite(o_obv_mean) and o_obv > o_obv_mean) or o_vel_obv > 0 or o_hist > 0)
+        if not oi_flow_ok:
+            return False, "OI Long-Buildup Flow fail", None
+        return True, "", _oi_bb_snapshot(o_bb_gate, idx_i)
+
+    # Precompute vectorized Institutional Trend Regime EMAs + Anti-Chop (CHOP, ER, Linear Regression R^2) + 3x Causal HTF
     _px_arr = np.asarray(close[:n], dtype=float)
     _sig_arr = np.asarray((close[:n] if ind_close is None else ind_close[:n]), dtype=float)
+    _px_h_arr = np.asarray(bar_high[:n], dtype=float) if bar_high is not None else _px_arr
+    _px_l_arr = np.asarray(bar_low[:n], dtype=float) if bar_low is not None else _px_arr
+    _px_chop, _px_er, _px_r2 = _compute_trend_quality(_px_h_arr, _px_l_arr, _px_arr)
+    _htf_ctx = _compute_htf_trend_context(_px_h_arr, _px_l_arr, _px_arr, mult=3)
     ema8_px = _ewm(_px_arr, 2.0 / 9.0)
     ema21_px = _ewm(_px_arr, 2.0 / 22.0)
     ema50_px = _ewm(_px_arr, 2.0 / 51.0)
     ema8_sig = _ewm(_sig_arr, 2.0 / 9.0)
     ema21_sig = _ewm(_sig_arr, 2.0 / 22.0)
     ema50_sig = _ewm(_sig_arr, 2.0 / 51.0)
+
+    # Intraday 15m Opening Range High/Low (09:15-09:30) + Session VWAP/TWAP for non-option instruments
+    _or_end = min(n, scan_start + warmup) if ((not swing_mode) and warmup >= 2) else scan_start
+    _px_orh = float(np.max(_px_h_arr[scan_start:_or_end])) if _or_end > scan_start else None
+    _px_orl = float(np.min(_px_l_arr[scan_start:_or_end])) if _or_end > scan_start else None
+    _px_vwap = (
+        _compute_session_vwap(
+            _px_h_arr, _px_l_arr, _px_arr,
+            bar_vol[:n] if bar_vol is not None else None,
+            sess_starts[:n] if sess_starts is not None else None,
+        )
+        if (not is_option) else None
+    )
+
+    # Underlying Spot Structural Context (for Options: Spot VWAP + Spot ORB + Spot EMA + Spot Anti-Chop CHOP/ER/R^2 + 3x HTF)
+    _sp_c = np.asarray(spot_ctx['close'][:n], dtype=float) if (spot_ctx and spot_ctx.get('close') is not None and len(spot_ctx['close']) >= n) else None
+    _sp_h = np.asarray(spot_ctx['high'][:n], dtype=float) if (_sp_c is not None and spot_ctx.get('high') is not None) else _sp_c
+    _sp_l = np.asarray(spot_ctx['low'][:n], dtype=float) if (_sp_c is not None and spot_ctx.get('low') is not None) else _sp_c
+    _sp_vwap = np.asarray(spot_ctx['vwap'][:n], dtype=float) if (_sp_c is not None and spot_ctx.get('vwap') is not None) else None
+    _sp_chop = np.asarray(spot_ctx['chop'][:n], dtype=float) if (_sp_c is not None and spot_ctx.get('chop') is not None) else None
+    _sp_er = np.asarray(spot_ctx['er'][:n], dtype=float) if (_sp_c is not None and spot_ctx.get('er') is not None) else None
+    _sp_r2 = np.asarray(spot_ctx['r2'][:n], dtype=float) if (_sp_c is not None and spot_ctx.get('r2') is not None) else None
+    if _sp_c is not None and (_sp_chop is None or _sp_er is None or _sp_r2 is None):
+        _sp_chop, _sp_er, _sp_r2 = _compute_trend_quality(_sp_h, _sp_l, _sp_c)
+    _sp_htf = _compute_htf_trend_context(_sp_h, _sp_l, _sp_c, mult=3) if _sp_c is not None else None
+    _sp_is_call = bool(spot_ctx.get('is_call', True)) if spot_ctx else True
+    _sp_ema8 = _ewm(_sp_c, 2.0 / 9.0) if _sp_c is not None else None
+    _sp_ema21 = _ewm(_sp_c, 2.0 / 22.0) if _sp_c is not None else None
+    _sp_ema50 = _ewm(_sp_c, 2.0 / 51.0) if _sp_c is not None else None
+    _sp_orh = float(np.max(_sp_h[scan_start:_or_end])) if (_sp_h is not None and _or_end > scan_start) else None
+    _sp_orl = float(np.min(_sp_l[scan_start:_or_end])) if (_sp_l is not None and _or_end > scan_start) else None
+
     _adx_arr = kin_1m.get('adx')
     _pdi_arr = kin_1m.get('plus_di')
     _mdi_arr = kin_1m.get('minus_di')
@@ -3467,6 +4046,14 @@ def evaluate_anchor_tripwire(
     _adx_min = float(REGIME_ADX_MIN_SWING if swing_mode else REGIME_ADX_MIN_INTRADAY)
     _min_clv = float(REGIME_MIN_CLV or 0.60)
     _max_ema_stretch = float(REGIME_MAX_EMA21_STRETCH_ATR or 3.0) * (1.25 if swing_mode else 1.0)
+    _max_chop = float(REGIME_MAX_CHOP_SWING if swing_mode else REGIME_MAX_CHOP_INTRADAY)
+    _min_er = float(REGIME_MIN_ER_SWING if swing_mode else REGIME_MIN_ER_INTRADAY)
+    _min_r2 = float(REGIME_MIN_R2_SWING if swing_mode else REGIME_MIN_R2_INTRADAY)
+    _min_body_eff = float(REGIME_MIN_BODY_EFF or 0.42)
+    _htf_max_chop = float(HTF_MAX_CHOP_SWING if swing_mode else HTF_MAX_CHOP_INTRADAY)
+    _sp_max_chop = float(SPOT_MAX_CHOP_SWING if swing_mode else SPOT_MAX_CHOP_INTRADAY)
+    _sp_min_er = float(SPOT_MIN_ER_SWING if swing_mode else SPOT_MIN_ER_INTRADAY)
+    _sp_min_r2 = float(SPOT_MIN_R2_SWING if swing_mode else SPOT_MIN_R2_INTRADAY)
     regime_blocks = []
 
     def _high_conviction_regime_check(idx_i, direction, eff_atr_chk, is_win_reanc):
@@ -3497,13 +4084,17 @@ def evaluate_anchor_tripwire(
             if swing_mode and float(ema21_sig[idx_i]) > float(ema50_sig[idx_i]) * 1.005:
                 return False, "Swing signal macro EMA21 > EMA50"
 
-        # 2. ADX trend strength & directional dominance (eliminates flat chop)
+        # 2. ADX trend strength, directional dominance & expansion (eliminates flat chop & fading whipsaw bounces)
         if _adx_arr is not None and _pdi_arr is not None and _mdi_arr is not None and idx_i < len(_adx_arr):
             adx_v = float(_adx_arr[idx_i])
             pdi_v = float(_pdi_arr[idx_i])
             mdi_v = float(_mdi_arr[idx_i])
             if (not np.isfinite(adx_v)) or adx_v < _adx_min:
                 return False, f"ADX weak ({adx_v:.1f} < {_adx_min:g})"
+            if idx_i >= 2 and adx_v < 28.0:
+                adx_prev2 = float(_adx_arr[idx_i - 2])
+                if np.isfinite(adx_prev2) and adx_v < adx_prev2 - 0.5:
+                    return False, f"ADX rolling over ({adx_v:.1f} < {adx_prev2:.1f})"
             if is_b and pdi_v <= mdi_v:
                 return False, "+DI <= -DI"
             if (not is_b) and mdi_v <= pdi_v:
@@ -3517,12 +4108,13 @@ def evaluate_anchor_tripwire(
                 return False, "No 2-bar bearish follow-through"
         lb_st = max(0, idx_i - _brk_lb)
         if idx_i > lb_st:
+            # Use close-based Donchian box on options (avoids 1-tick illiquid option wicks blocking clean Wave-2 breakouts)
             if is_b:
-                box_hi = float(np.max(bar_high[lb_st:idx_i])) if bar_high is not None else float(np.max(_px_arr[lb_st:idx_i]))
+                box_hi = float(np.max(_px_arr[lb_st:idx_i])) if is_option else (float(np.max(bar_high[lb_st:idx_i])) if bar_high is not None else float(np.max(_px_arr[lb_st:idx_i])))
                 if c_i < box_hi * 0.998:
                     return False, "Inside consolidation box (no Donchian breakout)"
             else:
-                box_lo = float(np.min(bar_low[lb_st:idx_i])) if bar_low is not None else float(np.min(_px_arr[lb_st:idx_i]))
+                box_lo = float(np.min(_px_arr[lb_st:idx_i])) if is_option else (float(np.min(bar_low[lb_st:idx_i])) if bar_low is not None else float(np.min(_px_arr[lb_st:idx_i])))
                 if c_i > box_lo * 1.002:
                     return False, "Inside consolidation box (no Donchian breakdown)"
 
@@ -3556,8 +4148,142 @@ def evaluate_anchor_tripwire(
             if dist_ema21 > _max_ema_stretch * eff_atr_chk:
                 return False, f"Overextended from EMA21 ({dist_ema21 / eff_atr_chk:.1f} ATR > {_max_ema_stretch:g})"
 
-        # 6. Cash Equity / Spot OBV flow + macro EMA50 alignment (filters low-volume counter-trend fakeouts)
+        # 5b. Mathematical Anti-Choppy & True-Trend Filter (CHOP + Kaufman ER + Linear Regression R^2 + Body Efficiency + 3x Causal HTF)
+        if idx_i >= 5:
+            ch_v = float(_px_chop[idx_i])
+            er_v = float(_px_er[idx_i])
+            r2_v = float(_px_r2[idx_i])
+            if np.isfinite(ch_v) and ch_v > _max_chop:
+                return False, f"Choppy Market (CHOP {ch_v:.1f} > {_max_chop:g})"
+            if np.isfinite(er_v) and er_v < _min_er:
+                return False, f"Low Trend Efficiency (ER {er_v:.2f} < {_min_er:.2f})"
+            if np.isfinite(r2_v) and r2_v < _min_r2:
+                return False, f"Erratic/Spike Trend (R² {r2_v:.2f} < {_min_r2:.2f})"
+            if bar_open is not None and idx_i >= 3:
+                # Require at least 2 of the last 3 bars to close in trade direction (blocks 1-bar chop spikes)
+                _dir_bars = sum(
+                    1 for _k in (idx_i - 2, idx_i - 1, idx_i)
+                    if ((float(_px_arr[_k]) > float(bar_open[_k])) if is_b else (float(_px_arr[_k]) < float(bar_open[_k])))
+                )
+                if _dir_bars < 2:
+                    return False, "Alternating choppy candles (<2/3 directional)"
+                # Confirmed Bar-2 Continuation above/below EMA8 (never buy bar 1 of a sudden vertical spike out of flat chop)
+                if (not is_win_reanc) and idx_i >= 1:
+                    if is_b and float(_px_arr[idx_i - 1]) <= float(ema8_px[idx_i - 1]):
+                        return False, "Unconfirmed 1-bar EMA8 pop (needs bar-2 continuation)"
+                    if (not is_b) and float(_px_arr[idx_i - 1]) >= float(ema8_px[idx_i - 1]):
+                        return False, "Unconfirmed 1-bar EMA8 drop (needs bar-2 continuation)"
+                # Anti-Single-Bar-Spike Dominance: reject if 1 outlier bar accounts for >62% of entire 8-bar net move
+                if (not is_win_reanc) and idx_i >= 8:
+                    _net8 = abs(float(_px_arr[idx_i]) - float(_px_arr[idx_i - 8]))
+                    _max1 = max(abs(float(_px_arr[_k]) - float(_px_arr[_k - 1])) for _k in range(idx_i - 7, idx_i + 1))
+                    if _net8 > 1e-9 and (_max1 / _net8) > float(REGIME_MAX_SPIKE_DOM_RATIO or 0.62):
+                        return False, f"Single-bar spike trap (outlier {_max1/_net8*100:.0f}% of 8-bar move)"
+                # Regime-Adaptive Candle Body Efficiency: relaxed on ultra-smooth institutional grinds, strict on erratic/wicky tape
+                if bar_high is not None and bar_low is not None:
+                    _be_sum = 0.0
+                    for _k in range(idx_i - 3, idx_i + 1):
+                        _rg = max(float(bar_high[_k]) - float(bar_low[_k]), 1e-6)
+                        _be_sum += abs(float(_px_arr[_k]) - float(bar_open[_k])) / _rg
+                    _ultra_smooth = bool(ch_v <= 46.0 and er_v >= 0.52 and r2_v >= 0.72)
+                    _eff_be_min = float(REGIME_MIN_BODY_EFF_SMOOTH or 0.28) if _ultra_smooth else _min_body_eff
+                    if (_be_sum * 0.25) < _eff_be_min:
+                        return False, f"Wick-chaos chop (BodyEff {_be_sum*0.25:.2f} < {_eff_be_min:.2f})"
+            # Causal 3x Higher-Timeframe (15m for 5m intraday / 45m for 15m swing) alignment
+            if _htf_ctx is not None and idx_i >= 9:
+                hc = float(_htf_ctx['close'][idx_i])
+                he5 = float(_htf_ctx['ema5'][idx_i])
+                he13 = float(_htf_ctx['ema13'][idx_i])
+                hch = float(_htf_ctx['chop'][idx_i])
+                if np.isfinite(hch) and hch > _htf_max_chop:
+                    return False, f"HTF Choppy (3x-HTF CHOP {hch:.1f} > {_htf_max_chop:g})"
+                if is_b and not (hc > he5 and he5 >= he13 * 0.998):
+                    return False, "3x-HTF EMA trend not bullish"
+                if (not is_b) and not (hc < he5 and he5 <= he13 * 1.002):
+                    return False, "3x-HTF EMA trend not bearish"
+
+        # 6. Opening Range Breakout (15m Intraday ORB), Session VWAP, & Underlying Spot Anti-Chop + Structural Confirmation
+        if (not swing_mode) and (_px_orh is not None) and (_px_orl is not None):
+            if is_b and c_i <= _px_orh:
+                return False, "Inside 15m Opening Range (below ORH)"
+            if (not is_b) and c_i >= _px_orl:
+                return False, "Inside 15m Opening Range (above ORL)"
+
+        if is_option and _sp_c is not None:
+            sc_i = float(_sp_c[idx_i])
+            sp_slope_idx = max(0, idx_i - 3)
+            # Spot Anti-Chop gate: underlying MUST be trending smoothly (CHOP + ER + R^2 + 3x HTF), NOT chopping sideways!
+            if idx_i >= 5 and _sp_chop is not None and _sp_er is not None:
+                if np.isfinite(_sp_chop[idx_i]) and float(_sp_chop[idx_i]) > _sp_max_chop:
+                    return False, f"Spot Choppy (CHOP {float(_sp_chop[idx_i]):.1f} > {_sp_max_chop:g})"
+                if np.isfinite(_sp_er[idx_i]) and float(_sp_er[idx_i]) < _sp_min_er:
+                    return False, f"Spot Low Efficiency (ER {float(_sp_er[idx_i]):.2f} < {_sp_min_er:.2f})"
+                if _sp_r2 is not None and np.isfinite(_sp_r2[idx_i]) and float(_sp_r2[idx_i]) < _sp_min_r2:
+                    return False, f"Spot Erratic/Spike (R² {float(_sp_r2[idx_i]):.2f} < {_sp_min_r2:.2f})"
+            if _sp_htf is not None and idx_i >= 9:
+                shc = float(_sp_htf['close'][idx_i])
+                she5 = float(_sp_htf['ema5'][idx_i])
+                she13 = float(_sp_htf['ema13'][idx_i])
+                shch = float(_sp_htf['chop'][idx_i])
+                if np.isfinite(shch) and shch > _htf_max_chop + 2.0:
+                    return False, f"Spot 3x-HTF Choppy ({shch:.1f})"
+                if _sp_is_call and not (shc > she5 and she5 >= she13 * 0.9985):
+                    return False, "Spot 3x-HTF not bullish (CE)"
+                if (not _sp_is_call) and not (shc < she5 and she5 <= she13 * 1.0015):
+                    return False, "Spot 3x-HTF not bearish (PE)"
+            if _sp_is_call:
+                # CE option requires genuinely bullish Underlying Spot: EMA stack + VWAP + 15m ORB + Close Donchian break
+                if not (sc_i > float(_sp_ema8[idx_i]) and float(_sp_ema8[idx_i]) > float(_sp_ema21[idx_i]) and float(_sp_ema21[idx_i]) > float(_sp_ema21[sp_slope_idx])):
+                    return False, "Spot EMA trend not bullish (CE)"
+                if swing_mode and float(_sp_ema21[idx_i]) < float(_sp_ema50[idx_i]) * 0.996:
+                    return False, "Spot swing EMA21 < EMA50 (CE)"
+                if _sp_vwap is not None and sc_i <= float(_sp_vwap[idx_i]):
+                    return False, "Spot below Session VWAP (CE)"
+                if (not swing_mode) and (_sp_orh is not None) and sc_i <= _sp_orh:
+                    return False, "Spot inside 15m Opening Range (CE)"
+                if idx_i > lb_st and sc_i < float(np.max(_sp_c[lb_st:idx_i])) * 0.9995:
+                    return False, "Spot inside Close Donchian box (CE)"
+            else:
+                # PE option requires genuinely bearish Underlying Spot: EMA stack + VWAP + 15m ORB + Close Donchian break
+                if not (sc_i < float(_sp_ema8[idx_i]) and float(_sp_ema8[idx_i]) < float(_sp_ema21[idx_i]) and float(_sp_ema21[idx_i]) < float(_sp_ema21[sp_slope_idx])):
+                    return False, "Spot EMA trend not bearish (PE)"
+                if swing_mode and float(_sp_ema21[idx_i]) > float(_sp_ema50[idx_i]) * 1.004:
+                    return False, "Spot swing EMA21 > EMA50 (PE)"
+                if _sp_vwap is not None and sc_i >= float(_sp_vwap[idx_i]):
+                    return False, "Spot above Session VWAP (PE)"
+                if (not swing_mode) and (_sp_orl is not None) and sc_i >= _sp_orl:
+                    return False, "Spot inside 15m Opening Range (PE)"
+                if idx_i > lb_st and sc_i > float(np.min(_sp_c[lb_st:idx_i])) * 1.0005:
+                    return False, "Spot inside Close Donchian box (PE)"
+
+        # 7. Cash Equity / Spot Index VWAP + OBV flow + macro EMA50 + gap-climax anti-chase guard
         if not is_option:
+            if _px_vwap is not None:
+                if is_b and c_i <= float(_px_vwap[idx_i]):
+                    return False, "Below Session VWAP"
+                if (not is_b) and c_i >= float(_px_vwap[idx_i]):
+                    return False, "Above Session VWAP"
+            if (not swing_mode) and (not is_win_reanc) and eff_atr_chk > 0 and scan_start < n:
+                _s_open = float(bar_open[scan_start]) if bar_open is not None else float(_px_arr[scan_start])
+                _open_move = (c_i - _s_open) if is_b else (_s_open - c_i)
+                if _s_open > 0 and (_open_move / _s_open) < 0.0025:
+                    return False, "Cash intraday move too flat (<0.25% chop)"
+                if abs(c_i - _s_open) > 4.5 * eff_atr_chk:
+                    return False, "Cash intraday move overextended from open"
+                # Block exhausted overnight gap-and-fade climax traps (>0.85% gap fading without mature smooth R^2)
+                if day_ref and day_ref > 0 and _s_open > 0:
+                    _gap_pct = ((_s_open - day_ref) / day_ref) * (100.0 if is_b else -100.0)
+                    _day_ext = ((c_i - day_ref) / day_ref) * (100.0 if is_b else -100.0)
+                    if _gap_pct > 0.85 and (idx_i - scan_start) < 6:
+                        return False, f"Exhausted opening gap climax ({_gap_pct:+.2f}%)"
+                    if _day_ext > 3.5:
+                        return False, f"Cash day move overextended ({_day_ext:+.2f}%)"
+            if bar_vol is not None and idx_i >= 6:
+                _bv_cur = float(bar_vol[idx_i])
+                _bv_win = bar_vol[max(0, idx_i - 14):idx_i]
+                _bv_avg = float(np.mean(_bv_win)) if len(_bv_win) > 0 else 0.0
+                if _bv_avg > 0 and _bv_cur < 1.05 * _bv_avg:
+                    return False, "Cash weak volume (<1.05x avg)"
             if is_b and float(ema21_px[idx_i]) < float(ema50_px[idx_i]) * 0.999:
                 return False, "Cash macro EMA21 < EMA50"
             if (not is_b) and float(ema21_px[idx_i]) > float(ema50_px[idx_i]) * 1.001:
@@ -3611,7 +4337,7 @@ def evaluate_anchor_tripwire(
                     elif DELTA_ENTRY_MAX_ABS and ld_i > float(DELTA_ENTRY_MAX_ABS):
                         opt_px_ok = False
                 if opt_px_ok and (not swing_mode):
-                    # Use intraday open reference for chase cap when available so far-month stale prev_close doesn't distort gating
+                    # Check BOTH session-open move AND prev-close Day % so gap-up morning climaxes (+40%+) are also blocked
                     chk_ref = day_open_ref if (day_open_ref and day_open_ref > 0) else day_ref
                     if chk_ref and chk_ref > 0:
                         dp_i = ((close[i] - chk_ref) / chk_ref) * 100.0
@@ -3619,6 +4345,39 @@ def evaluate_anchor_tripwire(
                             opt_px_ok = False
                         elif (not is_winning_reanchor) and OPT_MAX_DAY_PCT is not None and dp_i > float(OPT_MAX_DAY_PCT):
                             opt_px_ok = False
+                    if opt_px_ok and (not is_winning_reanchor) and day_ref and day_ref > 0:
+                        dp_prev = ((close[i] - day_ref) / day_ref) * 100.0
+                        if OPT_MAX_DAY_PCT is not None and dp_prev > float(OPT_MAX_DAY_PCT) * 1.15:
+                            opt_px_ok = False
+                        # Morning Opening Gap-Climax Shield: avoid chasing blown-out >22% gap opens in first 8 bars (wait for post-gap base/continuation)
+                        if opt_px_ok and day_open_ref and day_open_ref > 0 and (i - scan_start) < 8:
+                            open_gap_pct = ((day_open_ref - day_ref) / day_ref) * 100.0
+                            if open_gap_pct > 22.0:
+                                opt_px_ok = False
+                elif opt_px_ok and swing_mode and (not is_winning_reanchor) and OPT_MAX_DAY_PCT is not None:
+                    # Swing anti-chase: never enter a fresh option right after an exhausted gap/climax spike
+                    _sess_open_ref = day_open_ref if (day_open_ref and day_open_ref > 0) else None
+                    _prev_sess_close = None
+                    if sess_starts is not None and i < len(sess_starts):
+                        _s_idx = i
+                        while _s_idx > 0 and not bool(sess_starts[_s_idx]):
+                            _s_idx -= 1
+                        _sess_open_ref = float(bar_open[_s_idx]) if bar_open is not None else float(close[_s_idx])
+                        if _s_idx > 0:
+                            _prev_sess_close = float(close[_s_idx - 1])
+                    if _sess_open_ref and _sess_open_ref > 0:
+                        _dp_sess = ((close[i] - _sess_open_ref) / _sess_open_ref) * 100.0
+                        if _dp_sess > float(OPT_MAX_DAY_PCT) * 1.35:
+                            opt_px_ok = False
+                    if opt_px_ok and _prev_sess_close and _prev_sess_close > 0:
+                        _dp_prev_sw = ((close[i] - _prev_sess_close) / _prev_sess_close) * 100.0
+                        if _dp_prev_sw > float(OPT_MAX_DAY_PCT) * 1.45:
+                            opt_px_ok = False
+                        # Swing Opening Gap-Climax Shield: avoid chasing blown-out >22% overnight gap opens in first 4 bars of session
+                        if opt_px_ok and _sess_open_ref and _sess_open_ref > 0 and (i - _s_idx) < 4:
+                            _sw_open_gap = ((_sess_open_ref - _prev_sess_close) / _prev_sess_close) * 100.0
+                            if _sw_open_gap > 22.0:
+                                opt_px_ok = False
                 # Anti-Exhaustion / Anti-Climax Guard: reject blown-out climax spikes so entries happen near breakout inception
                 if opt_px_ok and (not is_winning_reanchor) and eff_atr_chk > 0:
                     max_bar_mult = float(OPTION_MAX_ENTRY_BAR_ATR or 0.0)
@@ -3636,9 +4395,15 @@ def evaluate_anchor_tripwire(
                         if (float(close[i]) - recent_lo) > max_run_mult * eff_atr_chk:
                             opt_px_ok = False
 
-            # Mandatory Lock 1 (BB/KC) + Lock 2 (3/4 Structure) + Lock 3 (Kinetic Shock Ignition) in BOTH Intraday & Swing
-            bull_trigger_ok = bull_struct and (bull_shock or is_winning_reanchor) and bb_kc_bull_fire
-            bear_trigger_ok = bear_struct and (bear_shock or is_winning_reanchor) and bb_kc_bear_fire
+            # Mandatory Lock 1 (BB/KC) + Lock 2 (3/4 Structure) + Lock 3 (Kinetic Shock OR Mathematically Smooth Institutional Trend)
+            _smooth_trend_ign = bool(
+                i >= 6
+                and float(_px_chop[i]) <= 51.0
+                and float(_px_er[i]) >= 0.40
+                and float(_px_r2[i]) >= 0.62
+            )
+            bull_trigger_ok = bull_struct and (bull_shock or is_winning_reanchor or _smooth_trend_ign) and bb_kc_bull_fire
+            bear_trigger_ok = bear_struct and (bear_shock or is_winning_reanchor or _smooth_trend_ign) and bb_kc_bear_fire
 
             if opt_px_ok and allow_bull and (not is_late_session[i]) and bull_trigger_ok:
                 if not iv_ok_bull:
@@ -3658,19 +4423,24 @@ def evaluate_anchor_tripwire(
                             if not vol_pass:
                                 vol_blocks.append((i, vol_why))
                             else:
-                                inc_snap = (
-                                    {"first_date": inception_gate["first_date"], "mean": float(inception_gate["mean"][i]), "z": float(inception_gate["z"][i]), "prior_days": int(inception_gate["prior_days"])}
-                                    if (inception_gate and i < len(inception_gate["mean"])) else None
-                                )
-                                anchor = {
-                                    "dir": "BULL", "idx": i, "time": dt_1m[i], "price": float(close[i]),
-                                    "delta": float(_live_d[i]) if _live_d is not None else float(close[i]),
-                                    "sig_delta": float(ind_close[i]) if (ind_close is not None and ENABLE_OPTION_DELTA_ENGINE) else (float(_live_d[i]) if _live_d is not None else float(close[i])),
-                                    "delta_bb": _delta_bb_snapshot(delta_gate, i),
-                                    "vol_bb": vol_snap,
-                                    "inception_delta": inc_snap,
-                                }
-                                break
+                                oi_pass, oi_why, oi_snap = _oi_engine_entry_check(i, is_winning_reanchor)
+                                if not oi_pass:
+                                    oi_blocks.append((i, oi_why))
+                                else:
+                                    inc_snap = (
+                                        {"first_date": inception_gate["first_date"], "mean": float(inception_gate["mean"][i]), "z": float(inception_gate["z"][i]), "prior_days": int(inception_gate["prior_days"])}
+                                        if (inception_gate and i < len(inception_gate["mean"])) else None
+                                    )
+                                    anchor = {
+                                        "dir": "BULL", "idx": i, "time": dt_1m[i], "price": float(close[i]),
+                                        "delta": float(_live_d[i]) if _live_d is not None else float(close[i]),
+                                        "sig_delta": float(ind_close[i]) if (ind_close is not None and ENABLE_OPTION_DELTA_ENGINE) else (float(_live_d[i]) if _live_d is not None else float(close[i])),
+                                        "delta_bb": _delta_bb_snapshot(delta_gate, i),
+                                        "vol_bb": vol_snap,
+                                        "oi_bb": oi_snap,
+                                        "inception_delta": inc_snap,
+                                    }
+                                    break
             elif opt_px_ok and allow_bear and (not is_late_session[i]) and bear_trigger_ok and iv_ok_bear:
                 reg_ok, reg_why = _high_conviction_regime_check(i, "BEAR", eff_atr_chk, is_winning_reanchor)
                 if not reg_ok:
@@ -3684,14 +4454,19 @@ def evaluate_anchor_tripwire(
                         if not vol_pass:
                             vol_blocks.append((i, vol_why))
                         else:
-                            anchor = {
-                                "dir": "BEAR", "idx": i, "time": dt_1m[i], "price": float(close[i]),
-                                "delta": float(_live_d[i]) if _live_d is not None else float(close[i]),
-                                "sig_delta": float(ind_close[i]) if (ind_close is not None and ENABLE_OPTION_DELTA_ENGINE) else (float(_live_d[i]) if _live_d is not None else float(close[i])),
-                                "delta_bb": _delta_bb_snapshot(delta_gate, i),
-                                "vol_bb": vol_snap,
-                            }
-                            break
+                            oi_pass, oi_why, oi_snap = _oi_engine_entry_check(i, is_winning_reanchor)
+                            if not oi_pass:
+                                oi_blocks.append((i, oi_why))
+                            else:
+                                anchor = {
+                                    "dir": "BEAR", "idx": i, "time": dt_1m[i], "price": float(close[i]),
+                                    "delta": float(_live_d[i]) if _live_d is not None else float(close[i]),
+                                    "sig_delta": float(ind_close[i]) if (ind_close is not None and ENABLE_OPTION_DELTA_ENGINE) else (float(_live_d[i]) if _live_d is not None else float(close[i])),
+                                    "delta_bb": _delta_bb_snapshot(delta_gate, i),
+                                    "vol_bb": vol_snap,
+                                    "oi_bb": oi_snap,
+                                }
+                                break
             i += 1
 
         if not anchor: break
@@ -3842,6 +4617,7 @@ def evaluate_anchor_tripwire(
                     'eff_atr': float(anchor['eff_atr']),
                     'delta_bb': anchor.get('delta_bb'),
                     'vol_bb': anchor.get('vol_bb'),
+                    'oi_bb': anchor.get('oi_bb'),
                     'inception_delta': anchor.get('inception_delta'),
                 }
                 kills.append(last_killed_info)
@@ -3869,6 +4645,7 @@ def evaluate_anchor_tripwire(
     if survived_anchor: return survived_anchor, {"status": "Survived", "kills": kills}
     info = dict(last_killed_info)
     if warzone_kills > 0 and info['dir'] == 'NONE': info['reason'] = f"Warzone Inversion Chop ({warzone_kills}x)"
+    elif oi_blocks and info['dir'] == 'NONE': info['reason'] = _oi_block_reason(oi_blocks, dt_1m, target_dt=target_dt, swing_mode=swing_mode)
     elif vol_blocks and info['dir'] == 'NONE': info['reason'] = _vol_block_reason(vol_blocks, dt_1m, target_dt=target_dt, swing_mode=swing_mode)
     elif inception_blocks and info['dir'] == 'NONE': info['reason'] = _inception_block_reason(inception_blocks, dt_1m, target_dt=target_dt, swing_mode=swing_mode)
     elif delta_blocks and info['dir'] == 'NONE': info['reason'] = _delta_block_reason(delta_blocks, dt_1m, target_dt=target_dt, swing_mode=swing_mode)
@@ -3949,7 +4726,11 @@ def prepare_series(master, target_dt, is_sector_index=False, is_option=False, op
     high = master['High'].values.astype(float)
     low = master['Low'].values.astype(float)
     vol = master['Volume'].values.astype(float)
+    oi = master['OI'].values.astype(float) if 'OI' in master.columns else np.zeros(len(close), dtype=float)
+    oi_lb = master['OI_LB'].values.astype(float) if 'OI_LB' in master.columns else None
+    oi_sb = master['OI_SB'].values.astype(float) if 'OI_SB' in master.columns else None
     sid, n = master['SessId'].values, len(close)
+    chop_arr, er_arr, r2_arr = _compute_trend_quality(high, low, close)
 
     sess_starts = np.zeros(n, dtype=bool)
     sess_starts[0] = True
@@ -3964,10 +4745,12 @@ def prepare_series(master, target_dt, is_sector_index=False, is_option=False, op
     delta_base_atr = None
     inception_delta = None
     is_expiry_day = False
+    spot_ctx = None
     delta_bb = _closed_delta_bb_gate("underlying spot 1m candles unavailable (fail-closed)") if (is_option and ENABLE_OPTION_DELTA_ENGINE) else None
     ind_open, ind_high, ind_low, ind_close = open_, high, low, close
     live_delta = None
     vol_engine = _build_option_volume_engine(vol, sess_starts, sid, close=close, open_=open_) if (is_option and ENABLE_OPTION_VOLUME_ENGINE) else None
+    oi_engine = _build_option_oi_engine(oi, sess_starts, sid, close=close, open_=open_, oi_lb=oi_lb, oi_sb=oi_sb, high=high, low=low) if (is_option and ENABLE_OPTION_OI_ENGINE) else None
 
     if is_option:
         if ENABLE_OPTION_DELTA_ENGINE:
@@ -3987,6 +4770,7 @@ def prepare_series(master, target_dt, is_sector_index=False, is_option=False, op
                         iv_arr, d_o, d_h, d_l, d_c, sig_o, sig_h, sig_l, sig_c = _compute_bs_delta_ohlc(
                             master, spot_df, stk_val, exp_dt, is_call_opt, cutoff_dt=cutoff_dt, swing_mode=swing_mode
                         )
+                        spot_ctx = _build_spot_regime_context(master, spot_df, is_call_opt, sess_starts, cutoff_dt=cutoff_dt)
                         if ENABLE_OPTION_IV_ENGINE:
                             iv_kin = _evaluate_iv_arrays(iv_arr, sess_starts, sid)
 
@@ -4075,7 +4859,9 @@ def prepare_series(master, target_dt, is_sector_index=False, is_option=False, op
         kc_upper, kc_lower = sma_kc + PRICE_KC_ATR_MULT * atr_kc, sma_kc - PRICE_KC_ATR_MULT * atr_kc
 
     return {
-        'open': open_, 'high': high, 'low': low, 'close': close, 'ind_close': ind_close, 'live_delta': live_delta,
+        'open': open_, 'high': high, 'low': low, 'close': close, 'vol': vol, 'oi': oi, 'sess_starts': sess_starts,
+        'chop': chop_arr, 'er': er_arr, 'r2': r2_arr,
+        'ind_close': ind_close, 'live_delta': live_delta, 'spot_ctx': spot_ctx,
         'dt': master['Datetime'].values, 'close_dt': master['CloseDt'].values,
         'sessions': master['Session'].values, 'unique_sessions': unique_sessions,
         'today_start': ts, 'scan_start': scan_start, 'target_dt': target_dt, 'swing_mode': bool(swing_mode),
@@ -4085,6 +4871,7 @@ def prepare_series(master, target_dt, is_sector_index=False, is_option=False, op
         'base_atr': base_atr, 'risk_atr': risk_atr, 'delta_base_atr': delta_base_atr, 'atr_bars': int(atr_bars), 'atr_tf': atr_tf_used,
         'kin': kin_out,
         'vol_engine': vol_engine,
+        'oi_engine': oi_engine,
         'iv_kin': iv_kin, 'delta_bb': delta_bb, 'inception_delta': inception_delta, 'is_expiry_day': is_expiry_day,
         'bb_upper': bb_upper, 'bb_lower': bb_lower,
         'kc_upper': kc_upper, 'kc_lower': kc_lower,
@@ -4108,10 +4895,27 @@ def row_at(S, end, symbol, sector="", sector_weight=0.0, is_sector_index=False, 
     allow_bull_anchor = True
     allow_bear_anchor = not (OPTIONS_BUYING_ONLY and is_opt)
     _live_d = S.get('live_delta') if is_opt else (S.get('live_delta') if S.get('live_delta') is not None else S.get('ind_close'))
+    _oi_eng = S.get('oi_engine')
+    _oi_bb_g = _oi_eng.get('oi_bb') if (_oi_eng and _oi_eng.get('available')) else None
+    _live_oi_dchg = (
+        float(_oi_bb_g['day_chg_pct'][last])
+        if (_oi_bb_g and _oi_bb_g.get('available') and last < len(_oi_bb_g['day_chg_pct']))
+        else None
+    )
+    _live_oi_quad = (
+        str(_oi_bb_g['quad'][last])
+        if (_oi_bb_g and _oi_bb_g.get('available') and _oi_bb_g.get('quad') and last < len(_oi_bb_g['quad']))
+        else None
+    )
 
     row = {
         'Symbol': symbol, 'LTP': ltp, 'DayChangePct': ((ltp - ref) / ref) * 100.0 if ref else 0.0,
         'OpenChangePct': open_chg_pct,
+        'ChopIdx': float(S['chop'][last]) if (S.get('chop') is not None and last < len(S['chop'])) else 50.0,
+        'EffRatio': float(S['er'][last]) if (S.get('er') is not None and last < len(S['er'])) else 0.5,
+        'TrendR2': float(S['r2'][last]) if (S.get('r2') is not None and last < len(S['r2'])) else 0.5,
+        'OIDayChgPct': _live_oi_dchg,
+        'OIQuad': _live_oi_quad,
         'ActiveAnchor': None, 'AnchorDate': '', 'DaysHeld': 0, 'AnchorPrice': 0.0, 'AnchorDir': "NONE", 'MovePct': 0.0,
         'State': "NONE", 'Blocks': 0, 'KilledTime': '-', 'KilledPrice': 0.0, 'RejectReason': "",
         'Kills': [], 'AtrBars': S['atr_bars'], 'AtrTf': S.get('atr_tf', ''), 'BaseAtr': base_atr, 'RiskAtr': S.get('risk_atr', base_atr),
@@ -4120,7 +4924,7 @@ def row_at(S, end, symbol, sector="", sector_weight=0.0, is_sector_index=False, 
         'KilledDelta': 0.0, 'PeakDelta': 0.0, 'PriorStops': 0, 'BankedR': 0.0,
         'TargetPrice': 0.0, 'SLPrice': 0.0, 'Sector': sector or DEFAULT_UNMAPPED_SECTOR,
         'SectorWeight': float(sector_weight or 0.0), 'AllSectors': list(all_sectors) if all_sectors else [(sector or DEFAULT_UNMAPPED_SECTOR, float(sector_weight or 0.0))], 'IsSectorIndex': bool(is_sector_index),
-        'DeltaBB': None, 'VolBB': None, 'InceptionDelta': None,
+        'DeltaBB': None, 'VolBB': None, 'OIBB': None, 'InceptionDelta': None,
     }
 
     iv_kin = S.get('iv_kin')
@@ -4131,11 +4935,13 @@ def row_at(S, end, symbol, sector="", sector_weight=0.0, is_sector_index=False, 
         day_ref=ref, day_open_ref=day_open_v, ind_close=S.get('ind_close'), live_delta=_live_d,
         delta_base_atr=S.get('delta_base_atr'), inception_gate=S.get('inception_delta'),
         is_expiry_day=bool(S.get('is_expiry_day', False)), swing_mode=swing_mode, target_dt=target_dt,
-        vol_engine=S.get('vol_engine'), bar_open=S.get('open'), bar_high=S.get('high'), bar_low=S.get('low')
+        vol_engine=S.get('vol_engine'), oi_engine=_oi_eng, bar_open=S.get('open'), bar_high=S.get('high'), bar_low=S.get('low'),
+        spot_ctx=S.get('spot_ctx'), bar_vol=S.get('vol'), sess_starts=S.get('sess_starts')
     )
     row['Kills'] = info.get('kills', [])
     row['DeltaBB'] = anchor.get('delta_bb') if anchor else None
     row['VolBB'] = anchor.get('vol_bb') if anchor else None
+    row['OIBB'] = (anchor.get('oi_bb') if anchor else None) or (_oi_bb_snapshot(_oi_eng.get('oi_bb'), last) if (_oi_eng and _oi_eng.get('available')) else None)
     row['InceptionDelta'] = anchor.get('inception_delta') if anchor else None
     eval_dir = anchor['dir'] if anchor else info.get('dir')
     if not eval_dir or eval_dir == "NONE": eval_dir = "BULL"
@@ -4462,6 +5268,7 @@ def merge_symbol_rows(rows):
             g_row['PremiumDir'] = direction
             g_row['DeltaBB'] = k.get('delta_bb')
             g_row['VolBB'] = k.get('vol_bb')
+            g_row['OIBB'] = k.get('oi_bb')
             g_row['InceptionDelta'] = k.get('inception_delta')
             g_row['KilledTime'], g_row['KilledPrice'], g_row['RejectReason'], g_row['State'] = k['killed_time'], float(k['killed_price']), k['reason'], "[STOPPED]"
             g_row['KilledDelta'] = float(k.get('killed_delta', 0.0) or 0.0)
@@ -5909,13 +6716,134 @@ def print_and_alert_tracked_history(tracked_symbol_raw, by_symbol, live_run=True
 # ==============================================================================
 # MAIN RUNNER
 # ==============================================================================
+def _is_healthy_sync_index(ir, want_dir, swing_mode=False):
+    """Strict Positive-Momentum Non-Choppy Index Sync Gate:
+    An index ONLY qualifies as a valid Sync Pillar (NIFTY 50 or Sectoral Index) if it is:
+    1) Genuinely positive (R >= +0.30R Intraday / +0.50R Swing) — NEVER red/reversing (-0.26R)!
+    2) Showing real institutional Day % expansion (>= 0.30% broad / >= 0.40% sectoral in trade dir, or R >= +1.0R in Swing)
+    3) Maintaining active live indicator momentum (Score >= 3/6 and ADX >= 1 or MACD >= 1)
+    4) Non-choppy (Choppiness Index <= SYNC_INDEX_MAX_CHOP when available)."""
+    if not ir:
+        return False
+    r_val = float(_r_multiple(ir, include_banked=False))
+    min_r = float(SYNC_INDEX_MIN_R_SWING if swing_mode else SYNC_INDEX_MIN_R_INTRADAY)
+    if r_val + 1e-9 < min_r:
+        return False
+    sym_u = str(ir.get("Symbol", "")).upper().strip()
+    is_broad = sym_u in ("NIFTY 50", "NIFTY BANK", "BANKNIFTY", "NIFTY FIN SERVICE", "FINNIFTY", "SENSEX", "BSE SENSEX")
+    min_dp = float(SYNC_BROAD_INDEX_MIN_DAY_PCT if is_broad else SYNC_SECTOR_INDEX_MIN_DAY_PCT)
+    dp = float(ir.get("DayChangePct", 0.0) or 0.0)
+    dir_dp = dp if want_dir == "BULL" else -dp
+    if (dir_dp + 1e-9 < min_dp) and not (swing_mode and r_val >= 1.0):
+        return False
+    chop_v = ir.get("ChopIdx")
+    if chop_v is not None and np.isfinite(float(chop_v)) and float(chop_v) > float(SYNC_INDEX_MAX_CHOP or 58.0):
+        return False
+    sc = _ind_scores(ir)
+    if sc['Max'] > 0:
+        min_sc = int(SYNC_INDEX_MIN_SCORE) if sc['Max'] <= 6 else int(SYNC_INDEX_MIN_SCORE * (sc['Max'] // 6))
+        if sc['Total'] < min_sc:
+            return False
+        if (sc['ADX'] < 1) and (sc['MACD'] < 1):
+            return False
+    return True
+
+
+def _is_healthy_still_holding(row, swing_mode=False):
+    """Strict Live Health, Anti-Chop, OI-Buildup & Actionable R:R Gate for 'Still Holding Good':
+    Blocks dead/decaying/choppy/OI-unwinding rows (MACD=0, ADX=0, CHOP>61.8, OI unwinding, fading off peak, or live R:R >= 0.98:1)."""
+    if not row:
+        return False
+    curr_r = float(_r_multiple(row, include_banked=False))
+    if STILL_HOLDING_MIN_R is not None and curr_r < float(STILL_HOLDING_MIN_R) - 1e-6:
+        return False
+    # 1. Check live indicator momentum scaled for 1-engine (/6), 2-engine (/12), or 3-engine (/18 with OI)
+    sc = _ind_scores(row)
+    if sc['Max'] >= 18:
+        if sc['Total'] < 8 or sc['ADX'] < 1:
+            return False
+        if sc['MACD'] < 1 and not (sc['BB'] >= 1 and sc['BB_KC'] >= 1 and sc['DI'] >= 1):
+            return False
+    elif sc['Max'] >= 12:
+        if sc['Total'] < 6 or sc['ADX'] < 1:
+            return False
+        if sc['MACD'] < 1 and not (sc['BB'] >= 1 and sc['BB_KC'] >= 1 and sc['DI'] >= 1):
+            return False
+    elif sc['Max'] > 0:
+        if sc['Total'] < 3 or sc['ADX'] < 1:
+            return False
+        if sc['MACD'] < 1 and sc['DI'] < 1:
+            return False
+    # 1b. Anti-Chop, Writer Short-Buildup & OI-Unwinding health check on live Still-Holding setups
+    chop_v = row.get('ChopIdx')
+    if chop_v is not None and np.isfinite(float(chop_v)) and float(chop_v) > 61.8 and curr_r < 2.0:
+        return False
+    oi_dchg = row.get('OIDayChgPct')
+    if oi_dchg is not None and np.isfinite(float(oi_dchg)):
+        max_unwind = float(OI_MAX_UNWIND_DAY_PCT if OI_MAX_UNWIND_DAY_PCT is not None else -3.0)
+        if float(oi_dchg) < max_unwind and int(sc.get('OIScore', 0) or 0) <= 0:
+            return False
+    if str(row.get('OIQuad') or '') == 'SB' and int(sc.get('OIScore', 0) or 0) <= 0 and curr_r < 2.0:
+        return False
+    # 2. Anti-fade check: reject setups already pulling back deeply off their post-anchor peak
+    ap = float(row.get('AnchorPrice', 0.0) or 0.0)
+    pk = float(row.get('PeakPrice', 0.0) or 0.0)
+    atr = float(row.get('BaseAtr', 0.0) or 0.0)
+    max_pb = float(STILL_HOLDING_MAX_PULLBACK_R_SWING if swing_mode else STILL_HOLDING_MAX_PULLBACK_R_INTRADAY)
+    if ap > 0 and pk > 0 and atr > 0 and max_pb > 0:
+        is_opt = _is_option_symbol(str(row.get('Symbol') or ''))
+        p_dir = 'BULL' if (OPTIONS_BUYING_ONLY and is_opt) else str(row.get('PremiumDir') or row.get('AnchorDir') or 'BULL').upper()
+        peak_r = ((ap - pk) if p_dir == 'BEAR' else (pk - ap)) / atr
+        if (peak_r - curr_r) > max_pb + 1e-6:
+            return False
+    # 3. Actionable live Risk-to-Reward check (blocks awful 1.00:1 / 1.19:1 late setups)
+    max_rr = float(STILL_HOLDING_MAX_RISK_REWARD or 0.0)
+    if max_rr > 0 and ap > 0 and atr > 0:
+        tgt_p = float(row.get('TargetPrice', 0.0) or 0.0)
+        sl_p = float(row.get('SLPrice', 0.0) or 0.0)
+        if tgt_p <= 0 or sl_p <= 0:
+            tgt_p, sl_p = _compute_target_sl(row)
+        ltp = float(row.get('LTP', 0.0) or 0.0)
+        is_opt = _is_option_symbol(str(row.get('Symbol') or ''))
+        p_dir = 'BULL' if (OPTIONS_BUYING_ONLY and is_opt) else str(row.get('PremiumDir') or row.get('AnchorDir') or 'BULL').upper()
+        rem_reward = max(0.0, (ltp - tgt_p) if p_dir == 'BEAR' else (tgt_p - ltp))
+        live_risk = max(0.0, (sl_p - ltp) if p_dir == 'BEAR' else (ltp - sl_p))
+        if rem_reward <= 1e-6:
+            return False
+        if (live_risk / rem_reward) > max_rr + 1e-6:
+            return False
+    return True
+
+
+def _should_send_sync_email(sync_stk_b, sync_stk_r):
+    """Hard guard: NEVER send a Sync(3/3) / Sync(2/3) email when 0 synced stocks or option strikes exist."""
+    return (len(sync_stk_b or []) + len(sync_stk_r or [])) > 0
+
+
 def _annotate_index_sync_tags(mode, bull_pool, bear_pool, bull_lists, bear_lists):
     """Tag INDEX_OPTIONS / SWING_INDEX setups with Sync(3/3), Sync(2/3), or Sync(1/3) based on how many
-    distinct benchmark indices align in the same direction. Returns a concise banner for subjects & console."""
+    distinct benchmark indices genuinely align in the same direction (positive R + active momentum + non-choppy)."""
     if not _is_index_option_mode(mode):
         return ""
-    bull_secs = sorted({str(r.get("Sector", "")).strip().upper() for r in (bull_pool or []) if r.get("Sector")})
-    bear_secs = sorted({str(r.get("Sector", "")).strip().upper() for r in (bear_pool or []) if r.get("Sector")})
+    sw_m = _is_swing_mode(mode)
+    min_r = float(SYNC_INDEX_MIN_R_SWING if sw_m else SYNC_INDEX_MIN_R_INTRADAY)
+    def _healthy_opt_secs(pool):
+        secs = set()
+        for r in (pool or []):
+            sec = str(r.get("Sector", "")).strip().upper()
+            if not sec:
+                continue
+            if float(_r_multiple(r, include_banked=False)) + 1e-9 < min_r:
+                continue
+            sc = _ind_scores(r)
+            if sc['Max'] >= 18 and sc['Total'] < 7:
+                continue
+            elif sc['Max'] >= 12 and sc['Total'] < 5:
+                continue
+            secs.add(sec)
+        return sorted(secs)
+    bull_secs = _healthy_opt_secs(bull_pool)
+    bear_secs = _healthy_opt_secs(bear_pool)
     banners = []
     for secs, lists_, dir_lbl in ((bull_secs, bull_lists, "BULL"), (bear_secs, bear_lists, "BEAR")):
         n_idx = len(secs)
@@ -5938,10 +6866,10 @@ def _annotate_index_sync_tags(mode, bull_pool, bear_pool, bull_lists, bear_lists
 
 
 def _compute_stock_sync_pillars(row, active_idx_map):
-    """Compute 3-pillar alignment score for STOCK_FNO / SWING_FNO / CASH_EQUITY:
+    """Compute 3-pillar alignment score for STOCK_FNO / SWING_FNO / CASH_EQUITY using ONLY healthy positive indices:
     - Pillar 1 (1/3): Stock/Option itself is active in direction
-    - Pillar 2 (+1):  >= 1 mapped Sectoral/Thematic Index is active in the same direction
-    - Pillar 3 (+1):  Broad Market NIFTY 50 is active in the same direction OR >= 2 mapped Sectoral Indices align
+    - Pillar 2 (+1):  >= 1 mapped Sectoral/Thematic Index is genuinely positive & trending in the same direction
+    - Pillar 3 (+1):  Broad Market NIFTY 50 is genuinely positive & trending in the same direction OR >= 2 healthy Sectoral Indices align
     Returns (score, tier_str, matched_sector_pairs, broad_ir, sector_sync_list)."""
     broad_ir = active_idx_map.get("NIFTY 50")
     sector_hits = [
@@ -5979,9 +6907,18 @@ def _compute_stock_sync_pillars(row, active_idx_map):
 
 
 def _annotate_sector_sync_rows(bull_lists, bear_lists, idx_bulls_ref, idx_bears_ref):
-    """Attach 3-pillar Sync(3/3) / Sync(2/3) / Sync(1/3) metadata & SectorSync onto stock/option rows."""
-    bull_idx_map = {str(r.get('Symbol', '')).upper().strip(): r for r in (idx_bulls_ref or []) if r.get('Symbol')}
-    bear_idx_map = {str(r.get('Symbol', '')).upper().strip(): r for r in (idx_bears_ref or []) if r.get('Symbol')}
+    """Attach 3-pillar Sync(3/3) / Sync(2/3) / Sync(1/3) metadata & SectorSync using ONLY healthy positive indices."""
+    sw_m = _is_swing_mode()
+    bull_idx_map = {
+        str(r.get('Symbol', '')).upper().strip(): r
+        for r in (idx_bulls_ref or [])
+        if r.get('Symbol') and _is_healthy_sync_index(r, "BULL", swing_mode=sw_m)
+    }
+    bear_idx_map = {
+        str(r.get('Symbol', '')).upper().strip(): r
+        for r in (idx_bears_ref or [])
+        if r.get('Symbol') and _is_healthy_sync_index(r, "BEAR", swing_mode=sw_m)
+    }
     for lst, idx_map in ((bull_lists, bull_idx_map), (bear_lists, bear_idx_map)):
         for rows in (lst or []):
             for r in (rows or []):
@@ -6004,9 +6941,10 @@ def _filter_synced_setups(
     - INDEX_OPTIONS / SWING_INDEX: keep only setups with SyncScore >= min_sync_score (default 2 -> Sync(3/3) & Sync(2/3)),
       excluding isolated 1/3 index noise.
     - STOCK_FNO / SWING_FNO / CASH_EQUITY: keep only setups with 3-pillar SyncScore >= min_sync_score
-      (Stock/Option + Sectoral Index + NIFTY 50 / 2nd Sector), sorted Sync(3/3) before Sync(2/3).
+      backed by genuinely positive, trending indices (never red/reversing -0.26R indices!), sorted Sync(3/3) before Sync(2/3).
     Returns (sync_idx_b, sync_idx_r, sync_stk_b, sync_stk_r)."""
     min_sc = max(1, min(3, int(MIN_SYNC_SCORE if min_sync_score is None else min_sync_score)))
+    sw_m = _is_swing_mode(mode)
     src_idx_b = list(idx_bulls_ref if idx_bulls_display is None else idx_bulls_display)
     src_idx_r = list(idx_bears_ref if idx_bears_display is None else idx_bears_display)
     if _is_index_option_mode(mode):
@@ -6016,8 +6954,16 @@ def _filter_synced_setups(
         sync_r.sort(key=lambda r: -int(r.get("SyncScore", 0) or 0))
         return src_idx_b, src_idx_r, sync_b, sync_r
 
-    active_bull_map = {str(r.get('Symbol', '')).upper().strip(): r for r in (idx_bulls_ref or []) if r.get('Symbol')}
-    active_bear_map = {str(r.get('Symbol', '')).upper().strip(): r for r in (idx_bears_ref or []) if r.get('Symbol')}
+    active_bull_map = {
+        str(r.get('Symbol', '')).upper().strip(): r
+        for r in (idx_bulls_ref or [])
+        if r.get('Symbol') and _is_healthy_sync_index(r, "BULL", swing_mode=sw_m)
+    }
+    active_bear_map = {
+        str(r.get('Symbol', '')).upper().strip(): r
+        for r in (idx_bears_ref or [])
+        if r.get('Symbol') and _is_healthy_sync_index(r, "BEAR", swing_mode=sw_m)
+    }
 
     def _match_multi_sector(rows_in, active_map):
         synced_rows = []
@@ -6112,6 +7058,8 @@ def run_screener(
             _eng_b.append(f"Black-Scholes |Δ| ({_dbb_p}-bar {'session-isolated' if ISOLATE_SESSION_BANDS else 'gap-stitched'} |Δ| > Upper BB +{_dbb_s:g}σ)")
         if ENABLE_OPTION_VOLUME_ENGINE:
             _eng_b.append(f"Volume ({int(VOL_BB_PERIOD)}-bar Vol > Upper BB +{float(VOL_BB_STD_MULT):g}σ)")
+        if ENABLE_OPTION_OI_ENGINE:
+            _eng_b.append(f"OI ({int(OI_BB_PERIOD)}-bar OI > Upper BB +{float(OI_BB_STD_MULT):g}σ, Long Buildup -> Score /18)")
         print(
             f"   {COLOR_DIM}» Option Signal Engine: Lock 1 (BB/KC), Lock 2 (Structure: MACD/ADX/+DI/-DI/OBV), Lock 3 (Kinetic Shock) & BB on {' + '.join(_eng_b)}{COLOR_RESET}"
         )
@@ -6422,14 +7370,14 @@ def run_screener(
     if SEND_DASHBOARD_EMAIL:
         new_b_cnt, new_r_cnt = len(new_stk_b), len(new_stk_r)
         new_idx_b_cnt, new_idx_r_cnt = len(new_idx_b), len(new_idx_r)
-        pure_total = new_b_cnt + new_r_cnt + new_idx_b_cnt + new_idx_r_cnt
+        pure_stk_total = new_b_cnt + new_r_cnt
 
         nb_ce, nb_pe = _ce_pe_counts(new_stk_b)
         nr_ce, nr_pe = _ce_pe_counts(new_stk_r)
 
         _ent_ti = _entity_labels(mode)[3]
-        if EMAIL_SEND_ONLY_WHEN_PURE_1ST_TIME_GT_0 and pure_total <= 0:
-            print(f"   {COLOR_YELLOW}📧 [dashboard-email] Skipped sending: No popup rows to send (Index: ▲{new_idx_b_cnt} ▼{new_idx_r_cnt} | {_ent_ti}: ▲{new_b_cnt} ▼{new_r_cnt}).{COLOR_RESET}")
+        if EMAIL_SEND_ONLY_WHEN_PURE_1ST_TIME_GT_0 and pure_stk_total <= 0:
+            print(f"   {COLOR_YELLOW}📧 [dashboard-email] Skipped sending: No tradable {_ent_ti} popup rows to send (Index: ▲{new_idx_b_cnt} ▼{new_idx_r_cnt} | {_ent_ti}: ▲0 ▼0).{COLOR_RESET}")
         else:
             _email_stock_popup_res = dict(stock_popup_res or {}, **{_k_b: new_stk_b, _k_r: new_stk_r})
             plain_text_report = build_full_untruncated_plain_text(
@@ -6467,7 +7415,7 @@ def run_screener(
                 key_ = (r_.get('Symbol'), r_.get('ActiveAnchor'))
                 if STILL_HOLDING_EXCLUDE_PURE_1ST_TIME and SEND_DASHBOARD_EMAIL and key_ in pure_keys:
                     continue
-                if STILL_HOLDING_MIN_R is not None and _r_multiple(r_, include_banked=False) < float(STILL_HOLDING_MIN_R) - 1e-6:
+                if not _is_healthy_still_holding(r_, swing_mode=swing_mode):
                     continue
                 rc = dict(r_)
                 if (not swing_mode) and str(rc.get('PopupType', '')) == '1ST-TIME' and key_ not in pure_keys:
@@ -6482,13 +7430,13 @@ def run_screener(
             _nf = _norm_sym(sector_filter)
             _eh_stk_b = [r for r in _eh_stk_b if _row_matches_sector_filter(r, _nf)]
             _eh_stk_r = [r for r in _eh_stk_r if _row_matches_sector_filter(r, _nf)]
-        holding_total = len(_eh_stk_b) + len(_eh_stk_r) + len(_eh_idx_b) + len(_eh_idx_r)
+        holding_stk_total = len(_eh_stk_b) + len(_eh_stk_r)
         hb_ce, hb_pe = _ce_pe_counts(_eh_stk_b)
         hr_ce, hr_pe = _ce_pe_counts(_eh_stk_r)
 
         _sh_ent_ti = _entity_labels(mode)[3]
-        if EMAIL_SEND_ONLY_WHEN_STILL_HOLDING_GT_0 and holding_total <= 0:
-            print(f"   {COLOR_YELLOW}📧 [still-holding-email] Skipped sending: No still-holding rows (Index: ▲{len(_eh_idx_b)} ▼{len(_eh_idx_r)} | {_sh_ent_ti}: ▲0 ▼0).{COLOR_RESET}")
+        if EMAIL_SEND_ONLY_WHEN_STILL_HOLDING_GT_0 and holding_stk_total <= 0:
+            print(f"   {COLOR_YELLOW}📧 [still-holding-email] Skipped sending: No tradable {_sh_ent_ti} still-holding rows (Index: ▲{len(_eh_idx_b)} ▼{len(_eh_idx_r)} | {_sh_ent_ti}: ▲0 ▼0).{COLOR_RESET}")
         else:
             holding_plain_text = build_still_holding_plain_text(
                 mode, cutoff_dt, checkpoints, _eh_idx_b, _eh_idx_r,
@@ -6540,8 +7488,9 @@ def run_screener(
         snr_ce, snr_pe = _ce_pe_counts(_sync_stk_r)
         _ent_ti = _entity_labels(mode)[3]
 
-        if EMAIL_SEND_ONLY_WHEN_PURE_1ST_TIME_GT_0 and sync_pure_total <= 0:
-            print(f"   {COLOR_YELLOW}📧 [sync-1st-time-email] Skipped sending: No Sync(3/3) or Sync(2/3) fresh popup rows (Index: ▲{sync_idx_b_cnt} ▼{sync_idx_r_cnt} | {_ent_ti}: ▲0 ▼0).{COLOR_RESET}")
+        # HARD GUARD: NEVER send a Sync(3/3) / Sync(2/3) email when 0 synced stocks/strikes are found (ignores --email-always-send!)
+        if not _should_send_sync_email(_sync_stk_b, _sync_stk_r):
+            print(f"   {COLOR_YELLOW}📧 [sync-1st-time-email] Skipped sending: 0 Sync(3/3) or Sync(2/3) {_ent_ti} found (Index: ▲{sync_idx_b_cnt} ▼{sync_idx_r_cnt} | {_ent_ti}: ▲0 ▼0).{COLOR_RESET}")
         else:
             _sync_tag_lbl = _sync_counts_tag(_sync_stk_b, _sync_stk_r, idx_banner=_sync_banner)
             _sync_idx_popup_res = dict(idx_popup_res or {}, **{_sk_b: _sync_idx_b, _sk_r: _sync_idx_r})
@@ -6581,7 +7530,7 @@ def run_screener(
                 key_ = (r_.get('Symbol'), r_.get('ActiveAnchor'))
                 if STILL_HOLDING_EXCLUDE_PURE_1ST_TIME and (SEND_SYNC_1ST_TIME_EMAIL or SEND_DASHBOARD_EMAIL) and key_ in _sync_pure_stk_keys:
                     continue
-                if STILL_HOLDING_MIN_R is not None and _r_multiple(r_, include_banked=False) < float(STILL_HOLDING_MIN_R) - 1e-6:
+                if not _is_healthy_still_holding(r_, swing_mode=swing_mode):
                     continue
                 rc = dict(r_)
                 if (not swing_mode) and str(rc.get('PopupType', '')).startswith('1ST-TIME') and key_ not in _sync_pure_stk_keys:
@@ -6605,8 +7554,9 @@ def run_screener(
         shr_ce, shr_pe = _ce_pe_counts(_sh_sync_stk_r)
         _sh_ent_ti = _entity_labels(mode)[3]
 
-        if EMAIL_SEND_ONLY_WHEN_STILL_HOLDING_GT_0 and sync_holding_total <= 0:
-            print(f"   {COLOR_YELLOW}📧 [sync-still-holding-email] Skipped sending: No Sync(3/3) or Sync(2/3) still-holding rows (Index: ▲{len(_sh_sync_idx_b)} ▼{len(_sh_sync_idx_r)} | {_sh_ent_ti}: ▲0 ▼0).{COLOR_RESET}")
+        # HARD GUARD: NEVER send a Sync(3/3) / Sync(2/3) Still-Holding email when 0 synced stocks/strikes are found!
+        if not _should_send_sync_email(_sh_sync_stk_b, _sh_sync_stk_r):
+            print(f"   {COLOR_YELLOW}📧 [sync-still-holding-email] Skipped sending: 0 Sync(3/3) or Sync(2/3) {_sh_ent_ti} still-holding rows (Index: ▲{len(_sh_sync_idx_b)} ▼{len(_sh_sync_idx_r)} | {_sh_ent_ti}: ▲0 ▼0).{COLOR_RESET}")
         else:
             _sh_sync_tag_lbl = _sync_counts_tag(_sh_sync_stk_b, _sh_sync_stk_r, idx_banner=_sync_banner)
             sync_holding_plain = build_still_holding_plain_text(
@@ -6785,6 +7735,8 @@ def parse_args():
     p.add_argument("--no-delta-exit", dest="delta_exit", action="store_false")
     p.add_argument("--vol-engine", dest="vol_engine", action="store_true", default=None)
     p.add_argument("--no-vol-engine", dest="vol_engine", action="store_false")
+    p.add_argument("--oi-engine", dest="oi_engine", action="store_true", default=None)
+    p.add_argument("--no-oi-engine", dest="oi_engine", action="store_false")
     p.add_argument("--iv-crush-pct", type=float, default=None)
     p.add_argument("--iv-crush-vel-mult", type=float, default=None)
 
@@ -7048,6 +8000,11 @@ if __name__ == "__main__":
         args.vol_engine
         if args.vol_engine is not None
         else _parse_bool_env(ENV_ENABLE_OPTION_VOLUME_ENGINE, ENABLE_OPTION_VOLUME_ENGINE)
+    )
+    ENABLE_OPTION_OI_ENGINE = (
+        args.oi_engine
+        if args.oi_engine is not None
+        else _parse_bool_env(ENV_ENABLE_OPTION_OI_ENGINE, ENABLE_OPTION_OI_ENGINE)
     )
     if args.iv_crush_pct is not None:
         IV_CRUSH_DROP_PCT = args.iv_crush_pct
