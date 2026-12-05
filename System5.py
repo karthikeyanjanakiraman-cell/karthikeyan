@@ -115,7 +115,8 @@ ENV_SMTP_PORT = "SMTP_PORT"
 API_HOST = "https://api.upstox.com"
 MASTER_BASE_URL = "https://assets.upstox.com/market-quote/instruments/exchange"
 DEFAULT_SMTP_SERVER = "smtp.gmail.com"
-DEFAULT_SMTP_PORT = 465
+DEFAULT_SMTP_PORT = 587
+SMTP_SSL_PORT = 465
 
 # --- Default Execution Profile ---
 TRADING_MODE = "STOCK_FNO"  # INDEX_OPTIONS | STOCK_FNO | CASH_EQUITY | SWING_FNO | SWING_INDEX
@@ -1628,6 +1629,8 @@ def build_dashboard_row(
     rsi11_v = round(float(mat["rsi11"][last]), 1)
 
     badge, state_code = classify_tmv_state(mtf_val, pilot_net, exec_net, chop_v, adx_v, eis_v)
+    if not has_fno:
+        badge = badge.replace("(BUY CE)", "(SPOT INDEX)").replace("(BUY PE)", "(SPOT INDEX)")
     dir_bias = "BULL" if mtf_val >= 0 else "BEAR"
 
     ind_map = {k: int(mat["scores"][k][last]) for k in INDICATOR_KEYS}
@@ -2630,32 +2633,55 @@ def _should_send_system5_email(prime_bull_rows, prime_bear_rows):
 
 
 def send_spider_email(rows, mode, html_doc, always_send=False, all_window_content=False, snapshot_label=""):
-    """Send Spider TMV HTML Dashboard via Gmail SMTP (respects --email-always-send or Zero-Empty-Email Guard)."""
-    bulls = [r for r in rows if r["state_code"] in ("PRIME_BULL", "SUPER_BULL")]
-    bears = [r for r in rows if r["state_code"] in ("PRIME_BEAR", "SUPER_BEAR")]
+    """
+    Send Spider TMV HTML Dashboard via SMTP (supports both STARTTLS port 587 and SSL port 465
+    with automatic failover, safe env-var parsing, and --email-always-send override).
+    """
+    if mode in ("STOCK_FNO", "CASH_EQUITY", "SWING_FNO"):
+        tradable_rows = [r for r in rows if r.get("category") == "STOCK_FNO"]
+    elif mode in ("INDEX_OPTIONS", "SWING_INDEX"):
+        tradable_rows = [r for r in rows if r.get("has_fno")]
+    else:
+        tradable_rows = [r for r in rows if r.get("has_fno") or r.get("category") == "STOCK_FNO"]
+
+    bulls = [r for r in tradable_rows if r["state_code"] in ("PRIME_BULL", "SUPER_BULL")]
+    bears = [r for r in tradable_rows if r["state_code"] in ("PRIME_BEAR", "SUPER_BEAR")]
+    all_bulls = [r for r in rows if r["state_code"] in ("PRIME_BULL", "SUPER_BULL")]
+    all_bears = [r for r in rows if r["state_code"] in ("PRIME_BEAR", "SUPER_BEAR")]
+
     if (not always_send) and ZERO_EMPTY_EMAIL_GUARD and not _should_send_system5_email(bulls, bears):
-        print("[System5 Email] Skipped: 0 qualifying Prime Bull/Bear setups (Zero-Empty-Email Guard).")
+        print(
+            f"[System5 Email] Skipped: 0 qualifying tradable Prime Bull/Bear setups in {mode} "
+            f"(All indices incl. spot: Bull={len(all_bulls)} Bear={len(all_bears)}; Zero-Empty-Email Guard)."
+        )
         return False
 
-    sender = os.environ.get(ENV_SENDER_EMAIL, "")
-    pwd = os.environ.get(ENV_SENDER_PASSWORD, "")
-    rcpt = os.environ.get(ENV_RECIPIENT_EMAIL, "")
-    if not (sender and pwd and rcpt):
+    sender = (os.environ.get(ENV_SENDER_EMAIL) or "").strip()
+    pwd = (os.environ.get(ENV_SENDER_PASSWORD) or "").strip()
+    rcpt_raw = (os.environ.get(ENV_RECIPIENT_EMAIL) or "").strip()
+    if not (sender and pwd and rcpt_raw):
         print("[System5 Email] SMTP credentials not configured in env; saved HTML locally instead.")
+        return False
+
+    rcpt_list = [r.strip() for r in re.split(r"[,;]+", rcpt_raw) if r.strip()]
+    if not rcpt_list:
         return False
 
     snap_tag = f" [{snapshot_label}]" if snapshot_label else ""
     msg = EmailMessage()
-    msg["Subject"] = f"[System5 Asit Baran Pati TMV {mode}]{snap_tag} Prime Bull: {len(bulls)} | Prime Bear: {len(bears)}"
+    msg["Subject"] = (
+        f"[System5 Asit Baran Pati TMV {mode}]{snap_tag} "
+        f"Tradable Bull: {len(bulls)} | Bear: {len(bears)} (All Bull: {len(all_bulls)} | Bear: {len(all_bears)})"
+    )
     msg["From"] = sender
-    msg["To"] = rcpt
+    msg["To"] = ", ".join(rcpt_list)
 
     summary_lines = [
         f"System 5.0 Spider TMV Dashboard ({mode}){snap_tag}",
-        f"Scanned: {len(rows)} live NSE symbols | Prime Bull: {len(bulls)} | Prime Bear: {len(bears)}",
+        f"Scanned: {len(rows)} live NSE symbols | Tradable Prime Bull: {len(bulls)}, Bear: {len(bears)} | All Bull: {len(all_bulls)}, Bear: {len(all_bears)}",
     ]
     if all_window_content and rows:
-        top_preview = sorted(rows, key=lambda r: abs(r["mtf_score"]), reverse=True)[:15]
+        top_preview = sorted(rows, key=lambda r: abs(r["mtf_score"]), reverse=True)[:20]
         summary_lines.append("Top MTF TMV Movers:")
         for r in top_preview:
             summary_lines.append(
@@ -2665,13 +2691,44 @@ def send_spider_email(rows, mode, html_doc, always_send=False, all_window_conten
     msg.add_alternative(html_doc, subtype="html")
     msg.add_attachment(html_doc.encode("utf-8"), maintype="text", subtype="html", filename=f"System5_Spider_{mode}.html")
 
-    host = os.environ.get(ENV_SMTP_SERVER, DEFAULT_SMTP_SERVER)
-    port = int(os.environ.get(ENV_SMTP_PORT, DEFAULT_SMTP_PORT))
-    with smtplib.SMTP_SSL(host, port, timeout=30) as srv:
-        srv.login(sender, pwd)
-        srv.send_message(msg)
-    print(f"[System5 Email] Sent to {rcpt} (Bull:{len(bulls)} Bear:{len(bears)} | always_send={always_send}).")
-    return True
+    host = (os.environ.get(ENV_SMTP_SERVER) or "").strip() or DEFAULT_SMTP_SERVER
+    port_raw = (os.environ.get(ENV_SMTP_PORT) or "").strip()
+    try:
+        port = int(port_raw) if port_raw else DEFAULT_SMTP_PORT
+    except ValueError:
+        port = DEFAULT_SMTP_PORT
+
+    def _deliver(target_port, use_ssl):
+        if use_ssl:
+            with smtplib.SMTP_SSL(host, target_port, timeout=30) as srv:
+                srv.login(sender, pwd)
+                srv.send_message(msg)
+        else:
+            with smtplib.SMTP(host, target_port, timeout=30) as srv:
+                srv.ehlo()
+                srv.starttls()
+                srv.ehlo()
+                srv.login(sender, pwd)
+                srv.send_message(msg)
+
+    # Attempt configured mode first (465 -> SSL, 587/other -> STARTTLS), then automatic failover
+    attempts = [(port, True), (587, False)] if port == SMTP_SSL_PORT else [(port, False), (SMTP_SSL_PORT, True)]
+    last_err = None
+    for idx, (try_port, use_ssl) in enumerate(attempts):
+        try:
+            _deliver(try_port, use_ssl)
+            proto = "SSL" if use_ssl else "STARTTLS"
+            print(
+                f"[System5 Email] Sent via {host}:{try_port} ({proto}) to {', '.join(rcpt_list)} "
+                f"(Tradable Bull:{len(bulls)} Bear:{len(bears)} | always_send={always_send})."
+            )
+            return True
+        except Exception as e:
+            last_err = e
+            if idx == 0:
+                print(f"[System5 Email] [warn] {host}:{try_port} failed ({e}); retrying fallback port...", flush=True)
+    print(f"[System5 Email] [warn] Email delivery failed after fallback ({last_err}); HTML dashboard saved locally.")
+    return False
 
 
 # ==============================================================================
