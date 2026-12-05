@@ -55,8 +55,8 @@ Spider Software / Fox Trader / RankDelta trading methodology:
 
   5. SPIDER-SOFTWARE-STYLE INTERACTIVE HTML DASHBOARD + CONSOLE MATRIX + EMAIL + BACKTEST:
      - Generates full interactive Spider-IRIS-style dark heatmap HTML dashboard
-     - Seamless Upstox API live & historical backtest + standalone Yahoo NSE backtest
-     - Zero-Empty-Email protection (never sends empty alert emails)
+     - 100% Upstox v2 API live snapshot & historical backtest engine (zero hardcoded lists)
+     - Configurable Zero-Empty-Email protection (--email-always-send override supported)
 ================================================================================
 """
 
@@ -1682,10 +1682,10 @@ def build_dashboard_row(
 
 
 # ==============================================================================
-# 7. LIVE DYNAMIC NSE DISCOVERY ENGINE + UPSTOX & YAHOO CONNECTORS (ZERO HARDCODING)
+# 7. LIVE DYNAMIC NSE DISCOVERY ENGINE + UPSTOX v2 API CONNECTOR (ZERO HARDCODING)
 # ==============================================================================
 def get_upstox_token():
-    return os.environ.get(ENV_UPSTOX_TOKEN) or os.environ.get(ENV_FALLBACK_TOKEN) or ""
+    return (os.environ.get(ENV_UPSTOX_TOKEN) or os.environ.get(ENV_FALLBACK_TOKEN) or "").strip()
 
 
 _LIVE_UNIVERSE_CACHE = None
@@ -1838,55 +1838,9 @@ def _classify_live_index_category(trading_symbol, name, broad_slugs, sectoral_sl
     return "BROAD" if is_fno_idx else "OTHER"
 
 
-def _build_yahoo_index_candidates(trading_symbol, name=""):
-    """
-    Algorithmically derive candidate Yahoo Finance chart tickers for any live NSE index
-    from its live exchange trading_symbol & name (zero static index-to-ticker table!).
-    """
-    cands = []
-    seen = set()
-
-    def _add(sym):
-        if sym and sym not in seen:
-            seen.add(sym)
-            cands.append(sym)
-
-    for raw in (trading_symbol, name):
-        ts = re.sub(r"\s+", " ", str(raw or "").strip().upper())
-        if not ts:
-            continue
-        # Primary NSE flagship mappings
-        if ts in ("NIFTY", "NIFTY 50"):
-            _add("^NSEI")
-        elif ts in ("BANKNIFTY", "NIFTY BANK"):
-            _add("^NSEBANK")
-        elif ts in ("NIFTYNXT50", "NIFTY NEXT 50"):
-            _add("^NSMIDCP")
-
-        # Pattern 1: Exact live NSE underscore Yahoo symbol (resolves 95+ NSE sectoral/thematic indices!)
-        us = re.sub(r"[^A-Z0-9]+", "_", ts).strip("_")
-        if us:
-            _add(f"{us}.NS")
-
-        # Pattern 2: Classic ^CNX<SUFFIX> for NSE legacy sectoral/thematic benchmarks
-        parts = ts.split()
-        if len(parts) >= 2 and parts[0] == "NIFTY":
-            joined = "".join(parts[1:])
-            _add(f"^CNX{joined}")
-            if joined == "COMMODITIES":
-                _add("^CNXCMDT")
-            elif joined in ("CONSUMPTION", "INDIACONSUMPTION"):
-                _add("^CNXCONSUM")
-            elif joined in ("SERVSECTOR", "SERVICESSECTOR"):
-                _add("^CNXSERVICE")
-            elif joined == "FINSERVICE":
-                _add("^CNXFIN")
-    return cands
-
-
 def load_live_nse_universe(force_refresh=False):
     """
-    100% Live Dynamic NSE Universe Discovery Engine (works WITHOUT any Upstox token!):
+    100% Live Dynamic NSE Universe Discovery Engine (Upstox Exchange Master + NiftyIndices):
       1. Downloads public NSE Exchange Instrument Master (NSE.json.gz) -> extracts ALL:
            - Active NSE F&O Equity Stocks (~218+ stocks, dynamically updated every series!)
            - Active NSE F&O Indices (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, NIFTYNXT50, etc.)
@@ -2052,7 +2006,6 @@ def load_live_nse_universe(force_refresh=False):
                 "fno_symbol": fno_sym,
                 "has_fno": is_fno_idx,
                 "category": cat,
-                "yahoo_candidates": _build_yahoo_index_candidates(tsym, nm),
             }
             if cat == "SECTORAL":
                 sectoral_indices.append(entry)
@@ -2065,9 +2018,9 @@ def load_live_nse_universe(force_refresh=False):
         if not broad_indices:
             broad_indices = [
                 {"symbol": "NIFTY", "trading_symbol": "NIFTY 50", "name": "Nifty 50", "instrument_key": "NSE_INDEX|Nifty 50",
-                 "fno_symbol": "NIFTY", "has_fno": True, "category": "BROAD", "yahoo_candidates": ["^NSEI"]},
+                 "fno_symbol": "NIFTY", "has_fno": True, "category": "BROAD"},
                 {"symbol": "BANKNIFTY", "trading_symbol": "NIFTY BANK", "name": "Nifty Bank", "instrument_key": "NSE_INDEX|Nifty Bank",
-                 "fno_symbol": "BANKNIFTY", "has_fno": True, "category": "BROAD", "yahoo_candidates": ["^NSEBANK"]},
+                 "fno_symbol": "BANKNIFTY", "has_fno": True, "category": "BROAD"},
             ]
         else:
             broad_indices.sort(key=lambda x: (not x["has_fno"], x["symbol"] != "NIFTY", x["symbol"] != "BANKNIFTY", x["symbol"]))
@@ -2096,96 +2049,132 @@ def load_live_nse_universe(force_refresh=False):
 load_upstox_nse_master = load_live_nse_universe
 
 
-def _pick_live_expiry(universe, fno_sym, expiry_type="nearest"):
+def _pick_live_expiry(universe, fno_sym, expiry_type="nearest", expiry_override="", ref_date=None):
     """Select exact live expiry date & DTE for an F&O symbol (zero hardcoded dates/DTEs!)."""
     if not fno_sym:
         return "", 0.0
     exps = universe["opt_expiries"].get(fno_sym) or []
     m_exps = universe["monthly_expiries"].get(fno_sym) or []
-    if expiry_type == "monthly" and m_exps:
-        exp_str = m_exps[0]
-    elif exps:
-        exp_str = exps[0]
+    ref_d = ref_date or datetime.now(IST).date()
+
+    # Filter expiries on or after ref_d when available
+    exps_ok = [e for e in exps if e >= ref_d.strftime("%Y-%m-%d")] or exps
+    m_exps_ok = [e for e in m_exps if e >= ref_d.strftime("%Y-%m-%d")] or m_exps
+
+    ov = str(expiry_override or "").strip().upper()
+    exp_str = ""
+    if ov:
+        if ov in ("CURRENT", "NEAREST", "WEEKLY"):
+            exp_str = exps_ok[0] if exps_ok else ""
+        elif ov in ("NEXT", "NEXT1"):
+            exp_str = exps_ok[1] if len(exps_ok) > 1 else (exps_ok[0] if exps_ok else "")
+        elif ov == "NEXT2":
+            exp_str = exps_ok[2] if len(exps_ok) > 2 else (exps_ok[-1] if exps_ok else "")
+        elif ov == "MONTHLY":
+            exp_str = m_exps_ok[0] if m_exps_ok else (exps_ok[0] if exps_ok else "")
+        elif ov == "NEXT_MONTHLY":
+            exp_str = m_exps_ok[1] if len(m_exps_ok) > 1 else (m_exps_ok[-1] if m_exps_ok else (exps_ok[-1] if exps_ok else ""))
+        elif re.match(r"^\d{4}-\d{2}-\d{2}$", ov):
+            exp_str = ov if ov in exps else (exps_ok[0] if exps_ok else ov)
+        else:
+            exp_str = exps_ok[0] if exps_ok else ""
+    elif expiry_type == "monthly" and m_exps_ok:
+        exp_str = m_exps_ok[0]
+    elif exps_ok:
+        exp_str = exps_ok[0]
     else:
         return "", 0.0
+
+    if not exp_str:
+        return "", 0.0
     try:
-        d_diff = (datetime.strptime(exp_str, "%Y-%m-%d").date() - datetime.now(IST).date()).days
+        d_diff = (datetime.strptime(exp_str, "%Y-%m-%d").date() - ref_d).days
         return exp_str, max(0.4, float(d_diff))
     except Exception:
         return exp_str, universe["opt_dte"].get(fno_sym, 1.0)
 
 
-_YAHOO_LOCK = threading.Lock()
-_YAHOO_NEXT_TS = 0.0
-_YAHOO_HOST_IDX = 0
-_YAHOO_HOSTS = ("query2.finance.yahoo.com", "query1.finance.yahoo.com")
-_YAHOO_MIN_INTERVAL = 0.11  # polite pacing (~9 req/s across query1+query2 -> zero 429 lockouts)
-YAHOO_WORKERS = 4
-YAHOO_TICKER_CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".system5_yahoo_ticker_cache.json")
+# --- Thread-Safe Upstox v2 Rate Limiter & Resilient JSON Client ---
+_UPSTOX_RATE_LOCK = threading.Lock()
+_UPSTOX_NEXT_TS = 0.0
+_UPSTOX_MIN_INTERVAL = 0.055  # ~18 req/s polite pacing well within Upstox v2 limits
+_UPSTOX_AUTH_WARNED = False
 
 
-def _yahoo_next_host_and_pace(extra_delay=0.0):
-    """Thread-safe polite rate limiter + query1/query2 rotation for Yahoo Finance."""
-    global _YAHOO_NEXT_TS, _YAHOO_HOST_IDX
-    with _YAHOO_LOCK:
+def _upstox_pace():
+    global _UPSTOX_NEXT_TS
+    with _UPSTOX_RATE_LOCK:
         now = time.monotonic()
-        wait = max(0.0, _YAHOO_NEXT_TS - now)
-        _YAHOO_NEXT_TS = max(now, _YAHOO_NEXT_TS) + _YAHOO_MIN_INTERVAL + extra_delay
-        host = _YAHOO_HOSTS[_YAHOO_HOST_IDX % len(_YAHOO_HOSTS)]
-        _YAHOO_HOST_IDX += 1
+        wait = max(0.0, _UPSTOX_NEXT_TS - now)
+        _UPSTOX_NEXT_TS = max(now, _UPSTOX_NEXT_TS) + _UPSTOX_MIN_INTERVAL
     if wait > 0:
         time.sleep(wait)
-    return host
 
 
-def _yahoo_cooldown(seconds=2.0):
-    """Globally back off all Yahoo worker threads briefly if HTTP 429 is ever seen."""
-    global _YAHOO_NEXT_TS
-    with _YAHOO_LOCK:
+def _upstox_cooldown(seconds=1.5):
+    global _UPSTOX_NEXT_TS
+    with _UPSTOX_RATE_LOCK:
         now = time.monotonic()
-        _YAHOO_NEXT_TS = max(_YAHOO_NEXT_TS, now + seconds)
+        _UPSTOX_NEXT_TS = max(_UPSTOX_NEXT_TS, now + seconds)
 
 
-def _yahoo_get_json(path_and_query, timeout=16, retries=3):
-    """Fetch JSON from Yahoo Finance with host rotation (query2/query1) and polite 429 backoff."""
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-        "Accept": "application/json,text/plain,*/*",
-    }
+def _upstox_api_get_json(url, params=None, timeout=20, retries=3):
+    """
+    Resilient Upstox v2 API GET returning parsed JSON dict.
+    Handles polite rate-limiting, automatic retry on HTTP 429/5xx, and works with or without requests.
+    """
+    global _UPSTOX_AUTH_WARNED
+    tok = get_upstox_token()
+    if not tok:
+        return None
+    headers = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
     sess = _get_upstox_http()
+
     for attempt in range(retries + 1):
-        host = _yahoo_next_host_and_pace()
-        url = f"https://{host}{path_and_query}"
+        _upstox_pace()
         try:
             if sess is not None:
-                r = sess.get(url, headers=headers, timeout=timeout)
+                r = sess.get(url, headers=headers, params=params, timeout=timeout)
                 if r.status_code == 200:
                     return r.json()
+                if r.status_code == 401:
+                    if not _UPSTOX_AUTH_WARNED:
+                        _UPSTOX_AUTH_WARNED = True
+                        print("[System 5.0] [ERROR] Upstox API returned HTTP 401 Unauthorized — please refresh UPSTOX_ACCESS_TOKEN.", flush=True)
+                    return None
                 if r.status_code in (400, 404):
                     return None
                 if r.status_code == 429:
-                    _yahoo_cooldown(1.8 * (attempt + 1))
+                    _upstox_cooldown(1.2 * (attempt + 1))
                     if attempt < retries:
                         continue
                     return None
                 if r.status_code in (500, 502, 503, 504) and attempt < retries:
-                    time.sleep(0.5 * (attempt + 1))
+                    time.sleep(0.45 * (attempt + 1))
                     continue
                 return None
             else:
-                req = urllib.request.Request(url, headers=headers)
+                full_url = url
+                if params:
+                    full_url = f"{url}?{urllib.parse.urlencode(params)}"
+                req = urllib.request.Request(full_url, headers=headers)
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
+            if e.code == 401:
+                if not _UPSTOX_AUTH_WARNED:
+                    _UPSTOX_AUTH_WARNED = True
+                    print("[System 5.0] [ERROR] Upstox API returned HTTP 401 Unauthorized — please refresh UPSTOX_ACCESS_TOKEN.", flush=True)
+                return None
             if e.code in (400, 404):
                 return None
             if e.code == 429:
-                _yahoo_cooldown(1.8 * (attempt + 1))
+                _upstox_cooldown(1.2 * (attempt + 1))
                 if attempt < retries:
                     continue
                 return None
             if e.code in (500, 502, 503, 504) and attempt < retries:
-                time.sleep(0.5 * (attempt + 1))
+                time.sleep(0.45 * (attempt + 1))
                 continue
             return None
         except Exception:
@@ -2196,125 +2185,6 @@ def _yahoo_get_json(path_and_query, timeout=16, retries=3):
     return None
 
 
-def _resolve_yahoo_candidates_batch(targets, interval="5m"):
-    """
-    Resolve multi-candidate index tickers in batches of 20 via Yahoo /v8/finance/spark
-    (only ~8 HTTP calls for all 67 live Broad/Sectoral/Thematic indices!) and cache
-    resolved tickers daily so we NEVER waste requests probing dead tickers or trigger 429s.
-    """
-    today_key = datetime.now(IST).strftime("%Y-%m-%d")
-    cache_data = {}
-    try:
-        if os.path.exists(YAHOO_TICKER_CACHE_PATH):
-            with open(YAHOO_TICKER_CACHE_PATH, "r", encoding="utf-8") as cf:
-                raw_c = json.load(cf)
-            if isinstance(raw_c, dict) and raw_c.get("date") == today_key:
-                cache_data = raw_c.get("resolved", {}) or {}
-    except Exception:
-        cache_data = {}
-
-    multi_targets = [t for t in targets if len(t.get("yahoo_cands") or []) > 1]
-    need_probe = [t for t in multi_targets if t["symbol"] not in cache_data]
-
-    if need_probe:
-        probe_cands = []
-        seen_c = set()
-        for t in need_probe:
-            for c in t["yahoo_cands"]:
-                if c and c not in seen_c:
-                    seen_c.add(c)
-                    probe_cands.append(c)
-
-        spark_iv = "60m" if interval == "60m" else "5m"
-        spark_rng = "1mo" if interval == "60m" else "5d"
-        valid_cands = set()
-        for i in range(0, len(probe_cands), 20):
-            batch = probe_cands[i:i + 20]
-            q_syms = urllib.parse.quote(",".join(batch))
-            payload = _yahoo_get_json(f"/v8/finance/spark?symbols={q_syms}&range={spark_rng}&interval={spark_iv}", timeout=16, retries=2)
-            if isinstance(payload, dict):
-                for sym, node in payload.items():
-                    if not isinstance(node, dict):
-                        continue
-                    closes = [c for c in (node.get("close") or []) if c is not None and c > 0]
-                    if len(closes) >= 5:
-                        valid_cands.add(sym)
-
-        for t in need_probe:
-            hit = next((c for c in t["yahoo_cands"] if c in valid_cands), "")
-            cache_data[t["symbol"]] = hit
-
-        try:
-            with open(YAHOO_TICKER_CACHE_PATH, "w", encoding="utf-8") as cf:
-                json.dump({"date": today_key, "resolved": cache_data}, cf, indent=2)
-        except Exception:
-            pass
-
-    resolved_targets = []
-    for t in targets:
-        if len(t.get("yahoo_cands") or []) > 1:
-            hit = cache_data.get(t["symbol"])
-            if hit:
-                t_copy = dict(t)
-                t_copy["yahoo_cands"] = [hit]
-                resolved_targets.append(t_copy)
-            elif hit is None:
-                resolved_targets.append(t)
-            # If hit == "" (confirmed unavailable on Yahoo), gracefully skip without error
-        else:
-            resolved_targets.append(t)
-    return resolved_targets
-
-
-def fetch_yahoo_nse_candles(yahoo_symbol, interval="5m", range_str="60d"):
-    """
-    Fetch real NSE historical OHLCV candles from Yahoo Finance (no API key needed).
-    Accepts either a single ticker string OR a list of algorithmic candidate tickers;
-    uses polite query2/query1 pacing + adaptive 429 backoff and NEVER raises unhandled errors.
-    """
-    cands = yahoo_symbol if isinstance(yahoo_symbol, (list, tuple)) else [yahoo_symbol]
-    for sym in cands:
-        if not sym:
-            continue
-        payload = _yahoo_get_json(
-            f"/v8/finance/chart/{urllib.parse.quote(str(sym))}?interval={interval}&range={range_str}",
-            timeout=18,
-            retries=3,
-        )
-        if not isinstance(payload, dict):
-            continue
-        res = (payload.get("chart") or {}).get("result") or []
-        if not res:
-            continue
-        r0 = res[0]
-        ts_list = r0.get("timestamp") or []
-        q = (r0.get("indicators") or {}).get("quote", [{}])[0]
-        opens = q.get("open") or []
-        highs = q.get("high") or []
-        lows = q.get("low") or []
-        closes = q.get("close") or []
-        vols = q.get("volume") or []
-
-        rows = []
-        sess_map = {}
-        for ts, bo, bh, bl, bc, bv in zip(ts_list, opens, highs, lows, closes, vols):
-            if bo is None or bh is None or bl is None or bc is None or bc <= 0:
-                continue
-            dt = datetime.fromtimestamp(ts, tz=IST).replace(tzinfo=None)
-            m_day = dt.hour * 60 + dt.minute
-            if interval in ("5m", "15m", "60m") and (m_day < SESSION_OPEN_MIN or m_day > 15 * 60 + 25):
-                continue
-            s_str = dt.strftime("%Y-%m-%d")
-            if s_str not in sess_map:
-                sess_map[s_str] = len(sess_map)
-            rows.append((dt, s_str, sess_map[s_str], m_day, float(bo), float(bh), float(bl), float(bc), float(bv or 0.0), 0.0))
-
-        if len(rows) >= 20:
-            cols = ["Datetime", "Session", "SessId", "Min", "Open", "High", "Low", "Close", "Volume", "OI"]
-            return pd.DataFrame({c: [r[idx] for r in rows] for idx, c in enumerate(cols)})
-    return pd.DataFrame()
-
-
 def fetch_upstox_option_chain_metrics(underlying_key, expiry_date, spot_px, direction, ivp_fallback):
     """
     Query Upstox v2 Live Option Chain (/v2/option/chain) to extract:
@@ -2322,20 +2192,16 @@ def fetch_upstox_option_chain_metrics(underlying_key, expiry_date, spot_px, dire
       - Nearest ATM / ITM live Option IV, Delta, Gamma, Theta, Vega, LTP & OI
     Gracefully returns None if unavailable (caller falls back to Black-Scholes RankDelta).
     """
-    tok = get_upstox_token()
-    sess = _get_upstox_http()
-    if not tok or sess is None or not expiry_date:
+    if not underlying_key or not expiry_date:
         return None
-    headers = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
-    try:
-        url = f"{API_HOST}/v2/option/chain"
-        r = sess.get(url, headers=headers, params={"instrument_key": underlying_key, "expiry_date": expiry_date}, timeout=12)
-        if r.status_code != 200:
-            return None
-        chain = r.json().get("data") or []
-        if not chain:
-            return None
-    except Exception:
+    payload = _upstox_api_get_json(
+        f"{API_HOST}/v2/option/chain",
+        params={"instrument_key": underlying_key, "expiry_date": expiry_date},
+        timeout=14,
+        retries=2,
+    )
+    chain = (payload or {}).get("data") or []
+    if not chain:
         return None
 
     tot_ce_oi = 0.0
@@ -2378,35 +2244,35 @@ def fetch_upstox_option_chain_metrics(underlying_key, expiry_date, spot_px, dire
     return {"pcr": pcr, "best_opt": best_opt, "tot_ce_oi": tot_ce_oi, "tot_pe_oi": tot_pe_oi}
 
 
-def fetch_upstox_candles(instrument_key, interval="1minute", from_date=None, to_date=None, include_intraday=True):
-    """Fetch live + historical OHLCV+OI candles from Upstox v2 API using UPSTOX_ACCESS_TOKEN."""
-    tok = get_upstox_token()
-    sess = _get_upstox_http()
-    if not tok or sess is None:
+def fetch_upstox_candles(instrument_key, interval="1minute", from_date=None, to_date=None, include_intraday=True, cutoff_dt=None):
+    """
+    Fetch live + historical OHLCV+OI candles strictly from Upstox v2 API using UPSTOX_ACCESS_TOKEN.
+    Automatically chunks date ranges within Upstox v2 limits (28d for 1minute, 90d for 30minute)
+    and slices strictly to <= cutoff_dt when a --date / --time snapshot is requested.
+    """
+    if not instrument_key or not get_upstox_token():
         return pd.DataFrame()
-    headers = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
     enc_key = urllib.parse.quote(instrument_key, safe="")
     today_d = datetime.now(IST).date()
     to_d = to_date or today_d
     from_d = from_date or (to_d - timedelta(days=25))
     all_raw = []
 
-    try:
-        url_h = f"{API_HOST}/v2/historical-candle/{enc_key}/{interval}/{to_d.strftime('%Y-%m-%d')}/{from_d.strftime('%Y-%m-%d')}"
-        r = sess.get(url_h, headers=headers, timeout=20)
-        if r.status_code == 200:
-            all_raw.extend(r.json().get("data", {}).get("candles", []) or [])
-    except Exception:
-        pass
+    chunk_days = 28 if interval == "1minute" else 90
+    cur_end = to_d
+    while cur_end >= from_d:
+        cur_start = max(from_d, cur_end - timedelta(days=chunk_days))
+        url_h = f"{API_HOST}/v2/historical-candle/{enc_key}/{interval}/{cur_end.strftime('%Y-%m-%d')}/{cur_start.strftime('%Y-%m-%d')}"
+        js = _upstox_api_get_json(url_h, timeout=20, retries=3)
+        if isinstance(js, dict):
+            all_raw.extend((js.get("data") or {}).get("candles") or [])
+        cur_end = cur_start - timedelta(days=1)
 
-    if include_intraday and to_d == today_d:
-        try:
-            url_i = f"{API_HOST}/v2/historical-candle/intraday/{enc_key}/{interval}"
-            r2 = sess.get(url_i, headers=headers, timeout=15)
-            if r2.status_code == 200:
-                all_raw.extend(r2.json().get("data", {}).get("candles", []) or [])
-        except Exception:
-            pass
+    if include_intraday and to_d >= today_d:
+        url_i = f"{API_HOST}/v2/historical-candle/intraday/{enc_key}/{interval}"
+        js2 = _upstox_api_get_json(url_i, timeout=16, retries=2)
+        if isinstance(js2, dict):
+            all_raw.extend((js2.get("data") or {}).get("candles") or [])
 
     if not all_raw:
         return pd.DataFrame()
@@ -2420,11 +2286,16 @@ def fetch_upstox_candles(instrument_key, interval="1minute", from_date=None, to_
             dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00")).astimezone(IST).replace(tzinfo=None)
         except Exception:
             continue
+        if cutoff_dt is not None and dt > cutoff_dt:
+            continue
         m_day = dt.hour * 60 + dt.minute
         if m_day < SESSION_OPEN_MIN or m_day > SESSION_CLOSE_MIN:
             continue
         oi_v = float(row[6]) if len(row) >= 7 and row[6] is not None else 0.0
         parsed[dt] = (float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5] or 0.0), oi_v)
+
+    if not parsed:
+        return pd.DataFrame()
 
     sorted_dts = sorted(parsed.keys())
     sess_map = {}
@@ -2437,6 +2308,25 @@ def fetch_upstox_candles(instrument_key, interval="1minute", from_date=None, to_
         out_rows.append((dt, s_str, sess_map[s_str], dt.hour * 60 + dt.minute, bo, bh, bl, bc, bv, boi))
     cols = ["Datetime", "Session", "SessId", "Min", "Open", "High", "Low", "Close", "Volume", "OI"]
     return pd.DataFrame({c: [r[idx] for r in out_rows] for idx, c in enumerate(cols)})
+
+
+def _fetch_upstox_target_candles(target, interval, from_d, to_d, include_intraday=True, cutoff_dt=None):
+    """
+    Fetch Upstox candles for a target; if a FUT instrument has sparse history
+    (e.g. fresh expiry rollover or historical replay date), fall back cleanly to its NSE_EQ underlying_key.
+    """
+    df = fetch_upstox_candles(
+        target["instrument_key"], interval=interval, from_date=from_d, to_date=to_d,
+        include_intraday=include_intraday, cutoff_dt=cutoff_dt,
+    )
+    if (df is None or len(df) < 40) and target.get("underlying_key") and target["underlying_key"] != target["instrument_key"]:
+        df_eq = fetch_upstox_candles(
+            target["underlying_key"], interval=interval, from_date=from_d, to_date=to_d,
+            include_intraday=include_intraday, cutoff_dt=cutoff_dt,
+        )
+        if df_eq is not None and len(df_eq) > (len(df) if df is not None else 0):
+            return df_eq
+    return df
 
 
 # ==============================================================================
@@ -2739,11 +2629,11 @@ def _should_send_system5_email(prime_bull_rows, prime_bear_rows):
     return (len(prime_bull_rows) + len(prime_bear_rows)) > 0
 
 
-def send_spider_email(rows, mode, html_doc):
-    """Send Spider TMV HTML Dashboard via Gmail SMTP only when qualifying setups exist."""
+def send_spider_email(rows, mode, html_doc, always_send=False, all_window_content=False, snapshot_label=""):
+    """Send Spider TMV HTML Dashboard via Gmail SMTP (respects --email-always-send or Zero-Empty-Email Guard)."""
     bulls = [r for r in rows if r["state_code"] in ("PRIME_BULL", "SUPER_BULL")]
     bears = [r for r in rows if r["state_code"] in ("PRIME_BEAR", "SUPER_BEAR")]
-    if ZERO_EMPTY_EMAIL_GUARD and not _should_send_system5_email(bulls, bears):
+    if (not always_send) and ZERO_EMPTY_EMAIL_GUARD and not _should_send_system5_email(bulls, bears):
         print("[System5 Email] Skipped: 0 qualifying Prime Bull/Bear setups (Zero-Empty-Email Guard).")
         return False
 
@@ -2754,11 +2644,24 @@ def send_spider_email(rows, mode, html_doc):
         print("[System5 Email] SMTP credentials not configured in env; saved HTML locally instead.")
         return False
 
+    snap_tag = f" [{snapshot_label}]" if snapshot_label else ""
     msg = EmailMessage()
-    msg["Subject"] = f"[System5 Asit Baran Pati TMV {mode}] Prime Bull: {len(bulls)} | Prime Bear: {len(bears)}"
+    msg["Subject"] = f"[System5 Asit Baran Pati TMV {mode}]{snap_tag} Prime Bull: {len(bulls)} | Prime Bear: {len(bears)}"
     msg["From"] = sender
     msg["To"] = rcpt
-    msg.set_content(f"System 5.0 Spider TMV Dashboard ({mode}): {len(bulls)} Prime Bull, {len(bears)} Prime Bear setups.")
+
+    summary_lines = [
+        f"System 5.0 Spider TMV Dashboard ({mode}){snap_tag}",
+        f"Scanned: {len(rows)} live NSE symbols | Prime Bull: {len(bulls)} | Prime Bear: {len(bears)}",
+    ]
+    if all_window_content and rows:
+        top_preview = sorted(rows, key=lambda r: abs(r["mtf_score"]), reverse=True)[:15]
+        summary_lines.append("Top MTF TMV Movers:")
+        for r in top_preview:
+            summary_lines.append(
+                f"  {r['symbol']:18s} [{r.get('category',''):9s}] MTF={r['mtf_score']:+5.1f} | {r['badge']} | {r['strike_rec']['contract']}"
+            )
+    msg.set_content("\n".join(summary_lines))
     msg.add_alternative(html_doc, subtype="html")
     msg.add_attachment(html_doc.encode("utf-8"), maintype="text", subtype="html", filename=f"System5_Spider_{mode}.html")
 
@@ -2767,12 +2670,12 @@ def send_spider_email(rows, mode, html_doc):
     with smtplib.SMTP_SSL(host, port, timeout=30) as srv:
         srv.login(sender, pwd)
         srv.send_message(msg)
-    print(f"[System5 Email] Sent to {rcpt} (Bull:{len(bulls)} Bear:{len(bears)}).")
+    print(f"[System5 Email] Sent to {rcpt} (Bull:{len(bulls)} Bear:{len(bears)} | always_send={always_send}).")
     return True
 
 
 # ==============================================================================
-# 9. UNIFIED LIVE TARGET BUILDER + YAHOO & UPSTOX ORCHESTRATORS
+# 9. UNIFIED LIVE TARGET BUILDER + 100% UPSTOX v2 ORCHESTRATORS
 # ==============================================================================
 def _summarize_trades(all_trades, mode, tag):
     nt = len(all_trades)
@@ -2787,17 +2690,70 @@ def _summarize_trades(all_trades, mode, tag):
     avg_mae = (sum(t["mae_r"] for t in all_trades) / nt) if nt else 0.0
     nodrop = (sum(1 for t in all_trades if t["mae_r"] >= -0.60) / nt * 100.0) if nt else 0.0
     return (
-        f"REAL NSE BACKTEST [{mode}] ({tag}): {nt} trades (Morn:{morn} Aft:{nt-morn}) | "
+        f"UPSTOX NSE BACKTEST [{mode}] ({tag}): {nt} trades (Morn:{morn} Aft:{nt-morn}) | "
         f"Win Rate: {wr:.1f}% | Net R: {net_r:+.2f}R ({(net_r/nt if nt else 0.0):+.2f}R/tr) | "
         f"Profit Factor: {pf:.2f} | Avg MAE: {avg_mae:+.2f}R | NoDrop(MAE>=-0.60R): {nodrop:.1f}%"
     )
 
 
+def _parse_snapshot_cutoff(date_str="", time_str=""):
+    """
+    Parse optional --date (YYYY-MM-DD) and --time (HH:MM or HH:MM:SS) IST arguments.
+    Returns (target_date, cutoff_dt_or_None, label_str).
+    """
+    now_ist = datetime.now(IST).replace(tzinfo=None)
+    if not date_str and not time_str:
+        return now_ist.date(), None, now_ist.strftime("%Y-%m-%d %H:%M IST")
+
+    if date_str:
+        try:
+            tgt_d = datetime.strptime(str(date_str).strip(), "%Y-%m-%d").date()
+        except ValueError:
+            print(f"[System 5.0] [warn] Invalid --date '{date_str}' (expected YYYY-MM-DD); using today {now_ist.date()}.")
+            tgt_d = now_ist.date()
+    else:
+        tgt_d = now_ist.date()
+
+    if time_str:
+        t_clean = str(time_str).strip()
+        parsed_t = None
+        for fmt in ("%H:%M:%S", "%H:%M"):
+            try:
+                parsed_t = datetime.strptime(t_clean, fmt).time()
+                break
+            except ValueError:
+                continue
+        if parsed_t is None:
+            print(f"[System 5.0] [warn] Invalid --time '{time_str}' (expected HH:MM); using 15:30 IST.")
+            cutoff_dt = datetime(tgt_d.year, tgt_d.month, tgt_d.day, 15, 30, 0)
+        else:
+            cutoff_dt = datetime(tgt_d.year, tgt_d.month, tgt_d.day, parsed_t.hour, parsed_t.minute, parsed_t.second)
+        return tgt_d, cutoff_dt, cutoff_dt.strftime("%Y-%m-%d %H:%M IST")
+
+    cutoff_dt = datetime(tgt_d.year, tgt_d.month, tgt_d.day, 15, 30, 0)
+    return tgt_d, cutoff_dt, f"{tgt_d.strftime('%Y-%m-%d')} 15:30 IST"
+
+
+def _parse_track_symbols(track_str=""):
+    """Parse optional --track symbol list (ignores empty/masked tokens like '***')."""
+    if not track_str:
+        return []
+    out = []
+    for tok in re.split(r"[,;\s]+", str(track_str).strip()):
+        s = tok.strip().upper()
+        if not s or set(s) <= {"*", "-", "_"}:
+            continue
+        if s not in out:
+            out.append(s)
+    return out
+
+
 def _build_live_scan_targets(
-    mode, universe, max_stocks=0, include_sectoral=True, include_thematic=True, expiry_type="auto"
+    mode, universe, max_stocks=0, include_sectoral=True, include_thematic=True,
+    expiry_type="auto", expiry_override="", ref_date=None, sector_filter=""
 ):
     """
-    Build the complete 100% LIVE target list shared across BOTH Yahoo & Upstox engines:
+    Build the complete 100% LIVE Upstox target list (zero hardcoded symbols/expiries/strikes):
       - Live Broad F&O Indices (discovered dynamically from NSE_FO underlying_type == INDEX)
       - Live Sectoral Indices (discovered dynamically from NSE_INDEX + NiftyIndices portal)
       - Live Thematic Indices (discovered dynamically from NSE_INDEX + NiftyIndices portal)
@@ -2806,6 +2762,7 @@ def _build_live_scan_targets(
     """
     swing_mode = mode in ("SWING_FNO", "SWING_INDEX")
     eff_exp_type = ("monthly" if swing_mode else "nearest") if expiry_type == "auto" else expiry_type
+    sec_filt = str(sector_filter or "").strip().upper()
     targets = []
     seen = set()
 
@@ -2813,10 +2770,16 @@ def _build_live_scan_targets(
         sym = entry["symbol"]
         if sym in seen:
             return
+        if sec_filt and entry["category"] in ("SECTORAL", "THEMATIC"):
+            if sec_filt not in sym.upper() and sec_filt not in entry["name"].upper():
+                return
         seen.add(sym)
         fno_sym = entry["fno_symbol"]
         has_fno = bool(entry["has_fno"] and fno_sym)
-        exp_str, dte_v = _pick_live_expiry(universe, fno_sym, expiry_type=eff_exp_type) if has_fno else ("", 0.0)
+        exp_str, dte_v = (
+            _pick_live_expiry(universe, fno_sym, expiry_type=eff_exp_type, expiry_override=expiry_override, ref_date=ref_date)
+            if has_fno else ("", 0.0)
+        )
         targets.append({
             "symbol": sym,
             "kind": "INDEX",
@@ -2826,7 +2789,6 @@ def _build_live_scan_targets(
             "underlying_key": entry["instrument_key"],
             "fno_symbol": fno_sym,
             "has_fno": has_fno,
-            "yahoo_cands": entry["yahoo_candidates"],
             "strikes": universe["opt_strikes"].get(fno_sym, []) if has_fno else [],
             "step": universe["opt_steps"].get(fno_sym) if has_fno else None,
             "expiry": exp_str,
@@ -2854,10 +2816,12 @@ def _build_live_scan_targets(
 
     # 4. Include ALL Live NSE F&O Equity Stocks (prefer FUT key in Upstox for live OI buildup!)
     fno_stocks = list(universe["fno_stocks"])
+    stock_sec_map = universe["stock_to_sector"]
+    if sec_filt:
+        fno_stocks = [s for s in fno_stocks if sec_filt in stock_sec_map.get(s, "").upper()]
     if max_stocks and int(max_stocks) > 0:
         fno_stocks = fno_stocks[:int(max_stocks)]
 
-    stock_sec_map = universe["stock_to_sector"]
     for sym in fno_stocks:
         if sym in seen:
             continue
@@ -2867,7 +2831,10 @@ def _build_live_scan_targets(
         ikey = eq_key if mode == "CASH_EQUITY" else (fut_key or eq_key)
         u_key = eq_key or ikey
         has_fno = (mode != "CASH_EQUITY") and (sym in universe["opt_expiries"] or sym in universe["fut_by_sym"])
-        exp_str, dte_v = _pick_live_expiry(universe, sym, expiry_type=eff_exp_type) if has_fno else ("", 0.0)
+        exp_str, dte_v = (
+            _pick_live_expiry(universe, sym, expiry_type=eff_exp_type, expiry_override=expiry_override, ref_date=ref_date)
+            if has_fno else ("", 0.0)
+        )
         targets.append({
             "symbol": sym,
             "kind": "STOCK",
@@ -2877,7 +2844,6 @@ def _build_live_scan_targets(
             "underlying_key": u_key,
             "fno_symbol": sym if has_fno else "",
             "has_fno": has_fno,
-            "yahoo_cands": [f"{sym}.NS"],
             "strikes": universe["opt_strikes"].get(sym, []) if has_fno else [],
             "step": universe["opt_steps"].get(sym) if has_fno else None,
             "expiry": exp_str,
@@ -2888,167 +2854,73 @@ def _build_live_scan_targets(
 
 
 # Backward-compatible helper alias
-def _build_upstox_scan_targets(mode, master, max_stocks=0, include_sectoral=True, include_thematic=True, expiry_type="auto"):
+def _build_upstox_scan_targets(
+    mode, master, max_stocks=0, include_sectoral=True, include_thematic=True,
+    expiry_type="auto", expiry_override="", ref_date=None, sector_filter=""
+):
     return _build_live_scan_targets(
         mode, master, max_stocks=max_stocks,
-        include_sectoral=include_sectoral, include_thematic=include_thematic, expiry_type=expiry_type
+        include_sectoral=include_sectoral, include_thematic=include_thematic,
+        expiry_type=expiry_type, expiry_override=expiry_override,
+        ref_date=ref_date, sector_filter=sector_filter,
     )
 
 
-def run_yahoo_real_nse_backtest(
-    mode="STOCK_FNO", n_days_oos=20, save_html=True, sync_nifty=True,
-    max_stocks=0, include_sectoral=True, include_thematic=True, expiry_type="auto"
+def run_upstox_live_scanner(
+    mode="STOCK_FNO", send_email=True, max_stocks=0,
+    include_sectoral=True, include_thematic=True, expiry_type="auto",
+    expiry_override="", target_date_str="", target_time_str="",
+    track_str="", sector_filter="", html_out="", save_html=True,
+    email_always_send=False, email_all_window_content=False,
 ):
     """
-    Run System 5.0 directly on REAL NSE Yahoo Finance candles using 100% LIVE
-    dynamically discovered NSE F&O stocks + Sectoral Indices + Thematic Indices
-    + live exchange expiries, strikes & lot sizes (zero hardcoding, zero errors!).
+    Run COMPLETE 100% UPSTOX Asit Baran Pati Spider TMV & RankDelta Dashboard:
+      - Discovers ALL live NSE F&O stocks + live Sectoral & Thematic indices + live expiries/strikes/lots
+      - Fetches 100% real Upstox v2 API candles (supports live market OR exact --date / --time snapshot)
+      - Enriches qualifying setups with LIVE Upstox Option Chain PCR, IV, Delta, Gamma, Theta, Vega
+      - Generates Interactive Spider HTML Dashboard + Configurable SMTP Alert
     """
-    swing_mode = mode in ("SWING_FNO", "SWING_INDEX")
-    is_idx_only = mode in ("INDEX_OPTIONS", "SWING_INDEX")
-    interval = "60m" if swing_mode else "5m"
-    rng = "1y" if swing_mode else "60d"
+    tok = get_upstox_token()
+    if not tok:
+        print(f"[System 5.0] [ERROR] Missing {ENV_UPSTOX_TOKEN} / {ENV_FALLBACK_TOKEN} environment variable. Upstox token is required.")
+        sys.exit(1)
 
     t0 = time.time()
-    print(f"[System 5.0] Discovering LIVE NSE F&O stocks, Sectoral & Thematic indices and live expiries...", flush=True)
+    swing_mode = mode in ("SWING_FNO", "SWING_INDEX")
+    candle_iv = "30minute" if swing_mode else "1minute"
+    lookback_days = 180 if swing_mode else 25
+    today_d = datetime.now(IST).date()
+    to_d, cutoff_dt, snap_label = _parse_snapshot_cutoff(target_date_str, target_time_str)
+    from_d = to_d - timedelta(days=lookback_days)
+    include_intraday = (to_d >= today_d)
+    track_syms = _parse_track_symbols(track_str)
+    out_html_path = html_out or HTML_DASHBOARD_PATH
+
+    print(f"[System 5.0] Discovering LIVE NSE Universe & scanning Upstox v2 Spider TMV [{mode}] @ {snap_label}...", flush=True)
     universe = load_live_nse_universe()
-    targets = _build_live_scan_targets(
-        mode, universe, max_stocks=max_stocks,
-        include_sectoral=include_sectoral, include_thematic=include_thematic, expiry_type=expiry_type,
-    )
+    targets = [
+        t for t in _build_live_scan_targets(
+            mode, universe, max_stocks=max_stocks,
+            include_sectoral=include_sectoral, include_thematic=include_thematic,
+            expiry_type=expiry_type, expiry_override=expiry_override,
+            ref_date=to_d, sector_filter=sector_filter,
+        )
+        if t.get("instrument_key")
+    ]
     n_brd = sum(1 for t in targets if t["category"] == "BROAD")
     n_sec = sum(1 for t in targets if t["category"] == "SECTORAL")
     n_thm = sum(1 for t in targets if t["category"] == "THEMATIC")
     n_stk = sum(1 for t in targets if t["category"] == "STOCK_FNO")
     print(
-        f"[System 5.0] Live Universe Ready ({time.time() - t0:.1f}s): {len(targets)} targets "
-        f"[{n_brd} Broad, {n_sec} Sectoral, {n_thm} Thematic, {n_stk} F&O Stocks] | Fetching {interval} ({rng})...",
+        f"[System 5.0] Live Upstox Universe Ready ({time.time() - t0:.1f}s): {len(targets)} targets "
+        f"[{n_brd} Broad, {n_sec} Sectoral, {n_thm} Thematic, {n_stk} F&O Stocks] | Upstox {candle_iv} ({from_d}..{to_d})...",
         flush=True,
     )
-
-    fetch_targets = _resolve_yahoo_candidates_batch(targets, interval=interval)
-    data_map = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(YAHOO_WORKERS, max(1, len(fetch_targets)))) as ex:
-        futs = {ex.submit(fetch_yahoo_nse_candles, t["yahoo_cands"], interval, rng): t for t in fetch_targets}
-        for f in concurrent.futures.as_completed(futs):
-            t = futs[f]
-            try:
-                df = f.result()
-                if df is not None and len(df) >= 40:
-                    data_map[t["symbol"]] = (df, t)
-            except Exception:
-                continue
-
-    print(f"[System 5.0] Loaded live {interval} candles for {len(data_map)}/{len(targets)} NSE symbols in {time.time() - t0:.1f}s.", flush=True)
-
-    # Build NIFTY market-sync direction map for STOCK_FNO / CASH_EQUITY
-    nifty_sync_map = None
-    nf_key = "NIFTY" if "NIFTY" in data_map else ("NIFTY 50" if "NIFTY 50" in data_map else None)
-    if sync_nifty and (not is_idx_only) and nf_key:
-        nf_pkg = build_mtf_tmv_dashboard_series(data_map[nf_key][0], swing_mode=swing_mode)
-        if nf_pkg is not None:
-            nf_dts = list(nf_pkg["df"]["Datetime"])
-            nf_ms = nf_pkg["mtf_score"]
-            nifty_sync_map = {}
-            for k, dt_k in enumerate(nf_dts):
-                if nf_ms[k] >= 25.0:
-                    nifty_sync_map[dt_k] = "BULL"
-                elif nf_ms[k] <= -25.0:
-                    nifty_sync_map[dt_k] = "BEAR"
-
-    all_trades = []
-    dashboard_rows = []
-    for t in targets:
-        sym = t["symbol"]
-        if sym not in data_map:
-            continue
-        df, meta = data_map[sym]
-        try:
-            mtf_pkg = build_mtf_tmv_dashboard_series(df, swing_mode=swing_mode)
-        except Exception:
-            continue
-        if mtf_pkg is None:
-            continue
-
-        row = build_dashboard_row(
-            sym, mtf_pkg, mode=mode, step=meta["step"], sector=meta["sector"],
-            category=meta["category"], strikes=meta["strikes"], expiry_date=meta["expiry"],
-            dte_days=meta["dte_days"], lot_size=meta["lot_size"], has_fno=meta["has_fno"],
-        )
-        if row:
-            dashboard_rows.append(row)
-
-        if (not is_idx_only) and meta["kind"] == "INDEX":
-            continue
-
-        sessions = sorted(mtf_pkg["df"]["Session"].unique().tolist())
-        sync_arg = None if meta["kind"] == "INDEX" else nifty_sync_map
-        if swing_mode:
-            trs, _ = evaluate_pati_trade_lifecycle(mtf_pkg, mode=mode, target_session=None, market_sync_by_dt=sync_arg)
-            for tr in trs:
-                tr["symbol"] = sym
-                all_trades.append(tr)
-        else:
-            eval_sessions = sessions[-n_days_oos:] if n_days_oos > 0 else sessions[5:]
-            for s_str in eval_sessions:
-                trs, _ = evaluate_pati_trade_lifecycle(mtf_pkg, mode=mode, target_session=s_str, market_sync_by_dt=sync_arg)
-                for tr in trs:
-                    tr["symbol"] = sym
-                    all_trades.append(tr)
-
-    summary = _summarize_trades(all_trades, mode, f"{rng} {interval} | {len(dashboard_rows)} live scrips")
-    print("\n" + summary)
-    print_spider_console_dashboard(dashboard_rows, mode, title_extra=f"| LIVE YAHOO {rng} {interval}")
-    if save_html and dashboard_rows:
-        out_file = f"System5_Spider_{mode}.html"
-        generate_spider_html_dashboard(dashboard_rows, mode, out_path=out_file, backtest_summary=summary)
-        print(f"[System 5.0] Interactive Spider Dashboard saved -> {out_file}")
-    return all_trades, dashboard_rows, summary
-
-
-def run_upstox_live_scanner(
-    mode="STOCK_FNO", send_email=True, max_stocks=0,
-    include_sectoral=True, include_thematic=True, expiry_type="auto"
-):
-    """
-    Run COMPLETE LIVE Asit Baran Pati Spider TMV & RankDelta Dashboard:
-      - Discovers ALL live NSE F&O stocks + live Sectoral & Thematic indices + live expiries/strikes/lots
-      - Uses Upstox v2 API if UPSTOX_ACCESS_TOKEN is configured, else seamlessly runs live Yahoo NSE feed
-      - Enriches qualifying setups with LIVE Upstox Option Chain PCR, IV, Delta, Gamma, Theta, Vega
-      - Generates Interactive Spider HTML Dashboard + Zero-Empty-Email SMTP Alert
-    """
-    tok = get_upstox_token()
-    if not tok:
-        print("[System 5.0] UPSTOX_ACCESS_TOKEN not set — running 100% LIVE Spider scan on Yahoo Finance NSE feed.")
-        _, rows, summary = run_yahoo_real_nse_backtest(
-            mode=mode, n_days_oos=5, save_html=True, max_stocks=max_stocks,
-            include_sectoral=include_sectoral, include_thematic=include_thematic, expiry_type=expiry_type,
-        )
-        if send_email and rows:
-            html_doc = generate_spider_html_dashboard(rows, mode, out_path=HTML_DASHBOARD_PATH, backtest_summary=summary)
-            send_spider_email(rows, mode, html_doc)
-        return rows
-
-    swing_mode = mode in ("SWING_FNO", "SWING_INDEX")
-    candle_iv = "30minute" if swing_mode else "1minute"
-    lookback_days = 180 if swing_mode else 25
-    today_d = datetime.now(IST).date()
-    from_d = today_d - timedelta(days=lookback_days)
-
-    print(f"[System 5.0] Discovering LIVE NSE Universe & scanning Upstox LIVE Spider TMV [{mode}]...", flush=True)
-    universe = load_live_nse_universe()
-    targets = [
-        t for t in _build_live_scan_targets(
-            mode, universe, max_stocks=max_stocks,
-            include_sectoral=include_sectoral, include_thematic=include_thematic, expiry_type=expiry_type,
-        )
-        if t.get("instrument_key")
-    ]
 
     rows = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(WORKERS, max(1, len(targets)))) as ex:
         futs = {
-            ex.submit(fetch_upstox_candles, t["instrument_key"], candle_iv, from_d, today_d, True): t
+            ex.submit(_fetch_upstox_target_candles, t, candle_iv, from_d, to_d, include_intraday, cutoff_dt): t
             for t in targets
         }
         for f in concurrent.futures.as_completed(futs):
@@ -3070,7 +2942,7 @@ def run_upstox_live_scanner(
                 # Enrich top trending setups & active F&O indices with LIVE Upstox Option Chain PCR & Greeks
                 fno_sym = t["fno_symbol"]
                 exp_use = t["expiry"]
-                if t["has_fno"] and exp_use and (abs(row["mtf_score"]) >= 45.0 or t["category"] == "BROAD"):
+                if include_intraday and t["has_fno"] and exp_use and (abs(row["mtf_score"]) >= 45.0 or t["category"] == "BROAD"):
                     oc = fetch_upstox_option_chain_metrics(
                         t["underlying_key"], exp_use, row["ltp"],
                         "BULL" if row["mtf_score"] >= 0 else "BEAR", row["ivp"],
@@ -3095,46 +2967,65 @@ def run_upstox_live_scanner(
             except Exception:
                 continue
 
-    print_spider_console_dashboard(rows, mode, title_extra="| UPSTOX LIVE")
-    html_doc = generate_spider_html_dashboard(rows, mode, out_path=HTML_DASHBOARD_PATH)
-    print(f"[System 5.0] Live Interactive Spider Dashboard saved -> {HTML_DASHBOARD_PATH}")
+    print(f"[System 5.0] Upstox scan finished in {time.time() - t0:.1f}s | Evaluated {len(rows)}/{len(targets)} live NSE symbols.", flush=True)
+    if track_syms and rows:
+        tracked_hits = [r for r in rows if r["symbol"].upper() in track_syms or any(ts in r["symbol"].upper() for ts in track_syms)]
+        if tracked_hits:
+            print(f"[System 5.0] Tracked Symbols ({len(tracked_hits)}):")
+            for r in tracked_hits:
+                print(f"   -> {r['symbol']:18s} | LTP={r['ltp']:9.2f} | MTF={r['mtf_score']:+5.1f} | {r['badge']} | {r['strike_rec']['contract']}")
+
+    print_spider_console_dashboard(rows, mode, title_extra=f"| UPSTOX @ {snap_label}")
+    html_doc = generate_spider_html_dashboard(
+        rows, mode, out_path=(out_html_path if save_html else None),
+        backtest_summary=f"UPSTOX LIVE SNAPSHOT [{mode}] @ {snap_label} | {len(rows)}/{len(targets)} live NSE scrips",
+    )
+    if save_html:
+        print(f"[System 5.0] Interactive Spider Dashboard saved -> {out_html_path}")
     if send_email and rows:
-        send_spider_email(rows, mode, html_doc)
+        send_spider_email(
+            rows, mode, html_doc,
+            always_send=email_always_send,
+            all_window_content=email_all_window_content,
+            snapshot_label=snap_label,
+        )
     return rows
 
 
 def run_upstox_historical_backtest(
-    mode="STOCK_FNO", from_str="", to_str="", max_stocks=0, sync_nifty=True,
-    include_sectoral=True, include_thematic=True, expiry_type="auto"
+    mode="STOCK_FNO", from_str="", to_str="", days=10, max_stocks=0, sync_nifty=True,
+    include_sectoral=True, include_thematic=True, expiry_type="auto",
+    expiry_override="", sector_filter="", html_out="", save_html=True,
+    send_email=False, email_always_send=False, email_all_window_content=False,
 ):
-    """Run historical backtest via Upstox v2 API (or live Yahoo NSE feed if token unset)."""
+    """Run historical backtest strictly via Upstox v2 API (100% live NSE discovery)."""
     tok = get_upstox_token()
     if not tok:
-        print("[System 5.0] UPSTOX_ACCESS_TOKEN not set — running live-universe Yahoo NSE historical backtest.")
-        return run_yahoo_real_nse_backtest(
-            mode=mode, n_days_oos=20, save_html=True, sync_nifty=sync_nifty,
-            max_stocks=max_stocks, include_sectoral=include_sectoral,
-            include_thematic=include_thematic, expiry_type=expiry_type,
-        )
+        print(f"[System 5.0] [ERROR] Missing {ENV_UPSTOX_TOKEN} / {ENV_FALLBACK_TOKEN} environment variable. Upstox token is required.")
+        sys.exit(1)
 
+    t0 = time.time()
     to_d = datetime.strptime(to_str, "%Y-%m-%d").date() if to_str else datetime.now(IST).date()
-    from_d = datetime.strptime(from_str, "%Y-%m-%d").date() if from_str else (to_d - timedelta(days=10))
+    from_d = datetime.strptime(from_str, "%Y-%m-%d").date() if from_str else (to_d - timedelta(days=max(1, int(days or 10))))
     swing_mode = mode in ("SWING_FNO", "SWING_INDEX")
     warmup_d = from_d - timedelta(days=(180 if swing_mode else 25))
     candle_iv = "30minute" if swing_mode else "1minute"
 
+    print(f"[System 5.0] Discovering LIVE NSE Universe for Upstox Backtest [{mode}] ({from_d}..{to_d})...", flush=True)
     universe = load_live_nse_universe()
     targets = [
         t for t in _build_live_scan_targets(
             mode, universe, max_stocks=max_stocks,
-            include_sectoral=include_sectoral, include_thematic=include_thematic, expiry_type=expiry_type,
+            include_sectoral=include_sectoral, include_thematic=include_thematic,
+            expiry_type=expiry_type, expiry_override=expiry_override,
+            ref_date=to_d, sector_filter=sector_filter,
         )
         if t.get("instrument_key")
     ]
 
     data_map = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(WORKERS, max(1, len(targets)))) as ex:
-        futs = {ex.submit(fetch_upstox_candles, t["instrument_key"], candle_iv, warmup_d, to_d, False): t for t in targets}
+        futs = {ex.submit(_fetch_upstox_target_candles, t, candle_iv, warmup_d, to_d, False, None): t for t in targets}
         for f in concurrent.futures.as_completed(futs):
             t = futs[f]
             try:
@@ -3143,6 +3034,8 @@ def run_upstox_historical_backtest(
                     data_map[t["symbol"]] = (df, t)
             except Exception:
                 continue
+
+    print(f"[System 5.0] Loaded Upstox {candle_iv} candles for {len(data_map)}/{len(targets)} NSE symbols in {time.time() - t0:.1f}s.", flush=True)
 
     nifty_sync = None
     nf_key = "NIFTY" if "NIFTY" in data_map else ("NIFTY 50" if "NIFTY 50" in data_map else None)
@@ -3192,49 +3085,94 @@ def run_upstox_historical_backtest(
     summary = _summarize_trades(all_trades, mode, f"UPSTOX {f_str}..{t_str} | {len(rows)} live scrips")
     print("\n" + summary)
     print_spider_console_dashboard(rows, mode, title_extra=f"| UPSTOX {f_str}..{t_str}")
+    out_f = html_out or f"System5_Spider_{mode}.html"
     if rows:
-        out_f = f"System5_Spider_{mode}.html"
-        generate_spider_html_dashboard(rows, mode, out_path=out_f, backtest_summary=summary)
+        html_doc = generate_spider_html_dashboard(
+            rows, mode, out_path=(out_f if save_html else None), backtest_summary=summary
+        )
+        if save_html:
+            print(f"[System 5.0] Backtest Spider Dashboard saved -> {out_f}")
+        if send_email:
+            send_spider_email(
+                rows, mode, html_doc,
+                always_send=email_always_send,
+                all_window_content=email_all_window_content,
+                snapshot_label=f"BT {f_str}..{t_str}",
+            )
     return all_trades, rows, summary
 
 
 # ==============================================================================
-# 10. CLI ENTRYPOINT
+# 10. CLI ENTRYPOINT (100% UPSTOX + FULL SYSTEM4 WORKFLOW COMPATIBILITY)
 # ==============================================================================
 def main():
-    p = argparse.ArgumentParser(description="System 5.0 — Asit Baran Pati 15-Indicator Spider TMV & RankDelta Engine (100% Live NSE Discovery)")
-    p.add_argument("--mode", default=TRADING_MODE, choices=list(MODE_RISK_PROFILES.keys()), help="Trading mode")
-    p.add_argument("--backtest", action="store_true", help="Run historical backtest (Upstox if token set, else live-universe Yahoo NSE)")
-    p.add_argument("--yahoo-backtest", action="store_true", help="Run historical backtest directly on real NSE Yahoo candles (100% live universe)")
-    p.add_argument("--from", dest="from_date", default="", help="Start date YYYY-MM-DD (for --backtest)")
-    p.add_argument("--to", dest="to_date", default="", help="End date YYYY-MM-DD (for --backtest)")
-    p.add_argument("--days", type=int, default=20, help="Intraday evaluation days (for --yahoo-backtest)")
+    valid_modes = list(MODE_RISK_PROFILES.keys()) + ["ALL"]
+    p = argparse.ArgumentParser(
+        description="System 5.0 — Asit Baran Pati 15-Indicator Spider TMV & RankDelta Engine (100% Upstox v2 + Live NSE Discovery)"
+    )
+    p.add_argument("--mode", default=TRADING_MODE, choices=valid_modes, help="Trading mode")
+    p.add_argument("--backtest", action="store_true", help="Run Upstox historical backtest across --from .. --to (or --days)")
+    p.add_argument("--from", dest="from_date", nargs="?", const="", default="", help="Start date YYYY-MM-DD (for --backtest)")
+    p.add_argument("--to", dest="to_date", nargs="?", const="", default="", help="End date YYYY-MM-DD (for --backtest)")
+    p.add_argument("--date", dest="target_date", nargs="?", const="", default="", help="Target snapshot date YYYY-MM-DD (IST)")
+    p.add_argument("--time", dest="target_time", nargs="?", const="", default="", help="Target snapshot cutoff time HH:MM (IST)")
+    p.add_argument("--days", type=int, default=10, help="Lookback evaluation days for --backtest")
     p.add_argument("--max-stocks", type=int, default=0, help="Max live F&O stocks to scan (0 = ALL active NSE F&O stocks)")
-    p.add_argument("--expiry-type", default="auto", choices=["auto", "nearest", "monthly"], help="Live option expiry selection (auto = nearest intraday / monthly swing)")
-    p.add_argument("--no-sectoral", action="store_true", help="Exclude live Sectoral indices from scan")
+    p.add_argument("--expiry", dest="expiry_override", nargs="?", const="", default="", help="Live expiry choice: CURRENT, NEXT1, MONTHLY, NEXT_MONTHLY, or YYYY-MM-DD")
+    p.add_argument("--expiry-type", default="auto", choices=["auto", "nearest", "monthly"], help="Live option expiry selection")
+    p.add_argument("--no-sectoral", "--no-sector-indices", dest="no_sectoral", action="store_true", help="Exclude live Sectoral indices from scan")
     p.add_argument("--no-thematic", action="store_true", help="Exclude live Thematic indices from scan")
+    p.add_argument("--sector", nargs="?", const="", default="", help="Optional sector/industry name filter")
     p.add_argument("--no-nifty-sync", action="store_true", help="Disable NIFTY market-breadth sync filter")
-    p.add_argument("--no-email", action="store_true", help="Skip sending SMTP email alerts")
-    args = p.parse_args()
+    p.add_argument("--track", nargs="?", const="", default="", help="Optional comma-separated symbols to highlight in console output")
+
+    # Full System4-compatible Email & HTML CLI flags
+    p.add_argument("--send-email", dest="send_email", action="store_true", default=SEND_EMAIL_ALERTS)
+    p.add_argument("--no-send-email", "--no-email", dest="send_email", action="store_false")
+    p.add_argument("--email-always-send", dest="email_always_send", action="store_true", default=False)
+    p.add_argument("--email-only-when-pure-1st-time", dest="email_always_send", action="store_false")
+    p.add_argument("--email-all-window-popups-content", dest="email_all_window_content", action="store_true", default=False)
+    p.add_argument("--email-only-pure-1st-time-content", dest="email_all_window_content", action="store_false")
+    p.add_argument("--send-still-holding-email", dest="send_still_holding_email", action="store_true", default=False)
+    p.add_argument("--no-send-still-holding-email", dest="send_still_holding_email", action="store_false")
+    p.add_argument("--send-sync-1st-time-email", dest="send_sync_1st_time_email", action="store_true", default=False)
+    p.add_argument("--no-send-sync-1st-time-email", dest="send_sync_1st_time_email", action="store_false")
+    p.add_argument("--send-sync-still-holding-email", dest="send_sync_still_holding_email", action="store_true", default=False)
+    p.add_argument("--no-send-sync-still-holding-email", dest="send_sync_still_holding_email", action="store_false")
+    p.add_argument("--email-always-send-still-holding", dest="email_always_send_still_holding", action="store_true", default=False)
+    p.add_argument("--email-only-when-still-holding-gt-0", dest="email_always_send_still_holding", action="store_false")
+    p.add_argument("--save-html", dest="save_html", action="store_true", default=True)
+    p.add_argument("--no-save-html", dest="save_html", action="store_false")
+    p.add_argument("--html-out", default="", help="Custom output path for Spider HTML dashboard")
+
+    # Use parse_known_args so extra workflow/runner flags NEVER crash execution with exit code 2
+    args, unknown = p.parse_known_args()
+    if unknown:
+        print(f"[System 5.0] [info] Ignoring extra compatibility args: {' '.join(unknown)}", flush=True)
 
     inc_sec = not args.no_sectoral
     inc_thm = not args.no_thematic
 
-    if args.yahoo_backtest:
-        run_yahoo_real_nse_backtest(
-            mode=args.mode, n_days_oos=args.days, save_html=True, sync_nifty=not args.no_nifty_sync,
-            max_stocks=args.max_stocks, include_sectoral=inc_sec, include_thematic=inc_thm, expiry_type=args.expiry_type,
-        )
-    elif args.backtest:
+    if args.backtest:
         run_upstox_historical_backtest(
-            mode=args.mode, from_str=args.from_date, to_str=args.to_date,
-            max_stocks=args.max_stocks, sync_nifty=not args.no_nifty_sync,
+            mode=args.mode, from_str=args.from_date, to_str=(args.to_date or args.target_date),
+            days=args.days, max_stocks=args.max_stocks, sync_nifty=not args.no_nifty_sync,
             include_sectoral=inc_sec, include_thematic=inc_thm, expiry_type=args.expiry_type,
+            expiry_override=args.expiry_override, sector_filter=args.sector,
+            html_out=args.html_out, save_html=args.save_html,
+            send_email=args.send_email, email_always_send=args.email_always_send,
+            email_all_window_content=args.email_all_window_content,
         )
     else:
         run_upstox_live_scanner(
-            mode=args.mode, send_email=(SEND_EMAIL_ALERTS and not args.no_email),
-            max_stocks=args.max_stocks, include_sectoral=inc_sec, include_thematic=inc_thm, expiry_type=args.expiry_type,
+            mode=args.mode, send_email=args.send_email,
+            max_stocks=args.max_stocks, include_sectoral=inc_sec, include_thematic=inc_thm,
+            expiry_type=args.expiry_type, expiry_override=args.expiry_override,
+            target_date_str=args.target_date, target_time_str=args.target_time,
+            track_str=args.track, sector_filter=args.sector,
+            html_out=args.html_out, save_html=args.save_html,
+            email_always_send=args.email_always_send,
+            email_all_window_content=args.email_all_window_content,
         )
 
 
