@@ -208,18 +208,28 @@ def compute_daily_atr_by_session(daily_bars):
     out = {}
     for i in range(1, len(ordered)):
         prev_c = float(closes[i - 1])
+        prev_h = float(highs[i - 1])
+        prev_l = float(lows[i - 1])
         prev_atr = float(atrs[i - 1])
         out[ordered[i]["sess"]] = {
             "daily_atr14": round(prev_atr, 2),
             "prev_close": round(prev_c, 2),
+            "prev_high": round(prev_h, 2),
+            "prev_low": round(prev_l, 2),
+            "prev_range": round(max(prev_h - prev_l, 0.0), 2),
             "daily_atr_pct": round((prev_atr / max(prev_c, EPS)) * 100.0, 2),
         }
     # Also map "NEXT" / latest completed bar for today's live session if today isn't in daily_bars yet
     last_c = float(closes[-1])
+    last_h = float(highs[-1])
+    last_l = float(lows[-1])
     last_atr = float(atrs[-1])
     out["__LATEST__"] = {
         "daily_atr14": round(last_atr, 2),
         "prev_close": round(last_c, 2),
+        "prev_high": round(last_h, 2),
+        "prev_low": round(last_l, 2),
+        "prev_range": round(max(last_h - last_l, 0.0), 2),
         "daily_atr_pct": round((last_atr / max(last_c, EPS)) * 100.0, 2),
     }
     return out
@@ -412,7 +422,7 @@ def load_nse_universe(ref_date=None):
                         "instrument_key": str(it.get("instrument_key") or ""),
                         "name": str(it.get("name") or sym),
                     }
-            elif seg == "NSE_FO" and itype in ("CE", "PE"):
+            elif seg == "NSE_FO" and itype in ("CE", "PE", "FUT"):
                 usym = str(it.get("underlying_symbol") or it.get("asset_symbol") or "").strip().upper()
                 exp_ms = it.get("expiry")
                 if not usym or not exp_ms:
@@ -423,15 +433,19 @@ def load_nse_universe(ref_date=None):
                     continue
                 if exp_d < ref_d:
                     continue
-                rec = fno_meta.setdefault(usym, {"expiries": {}, "lot_size": int(it.get("lot_size") or 0)})
+                rec = fno_meta.setdefault(usym, {"expiries": {}, "fut_expiries": {}, "lot_size": int(it.get("lot_size") or 0)})
                 if rec["lot_size"] <= 0 and it.get("lot_size"):
                     rec["lot_size"] = int(it["lot_size"])
                 exp_s = exp_d.strftime("%Y-%m-%d")
+                ikey = str(it.get("instrument_key") or "")
+                if itype == "FUT":
+                    if ikey:
+                        rec["fut_expiries"][exp_s] = ikey
+                    continue
                 eb = rec["expiries"].setdefault(exp_s, {"strikes": set(), "ce_keys": {}, "pe_keys": {}})
                 sk = float(it.get("strike_price") or 0.0)
                 if sk > 0.0:
                     eb["strikes"].add(sk)
-                    ikey = str(it.get("instrument_key") or "")
                     if itype == "CE":
                         eb["ce_keys"][sk] = ikey
                     else:
@@ -445,6 +459,8 @@ def load_nse_universe(ref_date=None):
                 continue
             near_exp = exp_list[0]
             eb = fm["expiries"][near_exp]
+            fut_exps = sorted(fm.get("fut_expiries", {}).keys())
+            near_fut_key = fm["fut_expiries"][fut_exps[0]] if fut_exps else ""
             strikes = sorted(eb["strikes"])
             step = 0.0
             if len(strikes) >= 2:
@@ -456,6 +472,7 @@ def load_nse_universe(ref_date=None):
                     "symbol": usym,
                     "kind": "INDEX",
                     "instrument_key": FNO_INDEX_NAMES[usym],
+                    "fut_key": near_fut_key,
                     "lot_size": fm["lot_size"],
                     "expiry": near_exp,
                     "strikes": strikes,
@@ -469,6 +486,7 @@ def load_nse_universe(ref_date=None):
                     "symbol": usym,
                     "kind": "STOCK",
                     "instrument_key": eq["instrument_key"],
+                    "fut_key": near_fut_key,
                     "name": eq["name"],
                     "lot_size": fm["lot_size"],
                     "expiry": near_exp,
@@ -576,6 +594,114 @@ def select_atm_option_strike(target, side: str, spot_px: float, prefer_itm1: boo
     }
 
 
+def build_nifty_benchmark_ctx(bars_1m, daily_ctx=None):
+    """
+    Build strictly causal per-session NIFTY 50 ATR-normalized intraday return lookup
+    for Global Filter #5 (Residual Relative Strength vs NIFTY 50).
+    Returns: { sess: { "open": float, "atr14": float, "bars": { min_close: close_px } } }
+    """
+    if not bars_1m:
+        return {}
+    bars_5m = resample_session_bars(bars_1m, 5)
+    if not daily_ctx:
+        d_bars = derive_daily_from_intraday(bars_1m)
+        daily_ctx = compute_daily_atr_by_session(d_bars) if d_bars else {}
+    ctx = {}
+    for b in bars_5m:
+        s = b["sess"]
+        rec = ctx.get(s)
+        if rec is None:
+            dinfo = (daily_ctx or {}).get(s) or (daily_ctx or {}).get("__LATEST__") or {}
+            atr14 = float(dinfo.get("daily_atr14") or (b["o"] * 0.01))
+            rec = {"open": float(b["o"]), "atr14": max(atr14, EPS), "bars": {}}
+            ctx[s] = rec
+        rec["bars"][int(b["min_close"])] = float(b["c"])
+    return ctx
+
+
+def fetch_live_derivatives_context(target, spot_px: float):
+    """
+    Fetch LIVE Upstox v2 Option Chain (OI Walls, PCR, Call/Put ΔOI) + Near-Month Futures OI
+    for Global Filter #2 (Forced-Hedging & Trapped-Position Fuel).
+    Called ONLY for Top-N qualified Stocks in Play during live scans (fast & zero rate-limit bloat).
+    Returns None gracefully if unavailable (e.g., offline / backtest / missing expiry).
+    """
+    if not target or not get_upstox_token() or spot_px <= 0.0:
+        return None
+    ikey = str(target.get("instrument_key") or "")
+    exp = str(target.get("expiry") or "")
+    fut_key = str(target.get("fut_key") or "")
+    out = {
+        "live": False,
+        "call_wall": 0.0,
+        "put_wall": 0.0,
+        "pcr": 0.0,
+        "ce_oi": 0.0,
+        "pe_oi": 0.0,
+        "ce_oi_chg": 0.0,
+        "pe_oi_chg": 0.0,
+        "fut_oi": 0.0,
+        "fut_oi_chg_pct": 0.0,
+        "fut_chg_pct": 0.0,
+    }
+
+    # 1. Upstox v2 Live Option Chain (near-spot ±8% strikes)
+    if ikey and exp:
+        qs = urllib.parse.urlencode({"instrument_key": ikey, "expiry_date": exp})
+        js_oc = _upstox_get_json(f"{API_HOST}/v2/option/chain?{qs}", timeout=12, retries=2)
+        rows = (js_oc.get("data") if isinstance(js_oc, dict) else None) or []
+        best_ce_oi, best_pe_oi = -1.0, -1.0
+        for r in rows:
+            try:
+                sk = float(r.get("strike_price") or 0.0)
+            except Exception:
+                continue
+            if sk <= 0.0 or abs(sk - spot_px) / max(spot_px, EPS) > 0.08:
+                continue
+            ce_md = ((r.get("call_options") or {}).get("market_data") or {})
+            pe_md = ((r.get("put_options") or {}).get("market_data") or {})
+            ce_oi = float(ce_md.get("oi") or 0.0)
+            ce_poi = float(ce_md.get("prev_oi") or ce_oi)
+            pe_oi = float(pe_md.get("oi") or 0.0)
+            pe_poi = float(pe_md.get("prev_oi") or pe_oi)
+            out["ce_oi"] += ce_oi
+            out["pe_oi"] += pe_oi
+            out["ce_oi_chg"] += (ce_oi - ce_poi)
+            out["pe_oi_chg"] += (pe_oi - pe_poi)
+            if sk >= spot_px * 0.985 and ce_oi > best_ce_oi:
+                best_ce_oi = ce_oi
+                out["call_wall"] = sk
+            if sk <= spot_px * 1.015 and pe_oi > best_pe_oi:
+                best_pe_oi = pe_oi
+                out["put_wall"] = sk
+        if out["ce_oi"] > 0.0 or out["pe_oi"] > 0.0:
+            out["pcr"] = round(out["pe_oi"] / max(out["ce_oi"], 1.0), 2)
+            out["live"] = True
+
+    # 2. Upstox v2 Live Futures Quote (Futures OI & OI Change %)
+    if fut_key:
+        qs_f = urllib.parse.urlencode({"instrument_key": fut_key})
+        js_f = _upstox_get_json(f"{API_HOST}/v2/market-quote/quotes?{qs_f}", timeout=10, retries=2)
+        data_f = (js_f.get("data") if isinstance(js_f, dict) else None) or {}
+        q = next(iter(data_f.values()), None) if isinstance(data_f, dict) else None
+        if isinstance(q, dict):
+            foi = float(q.get("oi") or 0.0)
+            # Upstox full quote exposes oi_day_low/oi_day_high or net_change; prefer prev_oi if present
+            fpoi = float(q.get("prev_oi") or q.get("oi_day_low") or 0.0)
+            if foi > 0.0:
+                out["fut_oi"] = foi
+                if fpoi > 0.0:
+                    out["fut_oi_chg_pct"] = round(((foi - fpoi) / fpoi) * 100.0, 2)
+                ohlc = q.get("ohlc") or {}
+                f_open = float(ohlc.get("open") or 0.0)
+                f_ltp = float(q.get("last_price") or 0.0)
+                if f_open > 0.0 and f_ltp > 0.0:
+                    out["fut_chg_pct"] = round(((f_ltp - f_open) / f_open) * 100.0, 2)
+                out["live"] = True
+
+    return out if out["live"] else None
+
+
 # ==============================================================================
 # 3. CORE MECHANICAL RVOL + ORB + VWAP ENGINE (100% CAUSAL, ZERO BLUR)
 # ==============================================================================
@@ -640,67 +766,239 @@ def compute_exact_sl_and_targets(entry_px: float, daily_atr14: float, side: str,
     return sl, t1, actual_risk, risk_pct, basis
 
 
-def evaluate_post10_5checks(window_bars, eval_bar, side: str, ref_entry_px: float, risk_dist: float,
-                            fail_limit: int = DEFAULT_AUDIT_FAIL_LIMIT):
+def _compute_hist_intraday_profiles(bars_5m_all, target_sess: str, lookback_days: int = 14):
     """
-    Post-10:00 IST 5-Point Anti-Stall Continuation Audit (100% Causal, Live at Any Run Time >= 10:00 IST):
-      C1. Shallow Hold            : Close in top 35% of session range 09:15..now (LONG) / bottom 35% (SHORT).
-      C2. VWAP Authority          : Close on right side of VWAP AND >= 4 of last 6 bars (30m) on right side.
-      C3. Directional Drive Body  : |Close_now - Open_09:15| / Session_Range >= 45% (true drive, not chop).
-      C4. Smooth Trend Efficiency : Kaufman ER >= 0.35 across 09:15..now AND 5m EMA(9) aligned with EMA(20).
-      C5. Expanding Progress      : Close beyond 09:15–09:30 range OR >= +0.40R profit cushion.
+    Strictly causal 14-day intraday profile prior to target_sess (zero lookahead):
+      - noise_sigma_by_min[m_close] : Zarattini-Aziz-Barbon (2024) 14-day mean |Close(t)/Open - 1|
+      - avg_vol_by_min[m_open]      : 14-day mean 5m bar volume at exact clock slot m_open
+    """
+    by_sess = {}
+    for b in bars_5m_all:
+        s = b["sess"]
+        if s >= target_sess:
+            continue
+        by_sess.setdefault(s, []).append(b)
+    prior_sessions = sorted(by_sess.keys())[-lookback_days:]
+    noise_acc = {}
+    vol_acc = {}
+    for s in prior_sessions:
+        s_bars = by_sess[s]
+        if not s_bars:
+            continue
+        s_open = float(s_bars[0]["o"])
+        if s_open <= 0.0:
+            continue
+        for b in s_bars:
+            mc = int(b["min_close"])
+            mo = int(b["min_open"])
+            abs_mv = abs(float(b["c"]) / s_open - 1.0)
+            noise_acc.setdefault(mc, []).append(abs_mv)
+            bv = float(b["v"] or 0.0)
+            if bv > 0.0:
+                vol_acc.setdefault(mo, []).append(bv)
+    noise_sigma = {mc: (sum(vals) / float(len(vals))) for mc, vals in noise_acc.items() if vals}
+    avg_vol = {mo: (sum(vals) / float(len(vals))) for mo, vals in vol_acc.items() if vals}
+    return noise_sigma, avg_vol, len(prior_sessions)
 
-    At 10:00 IST this matches the exact 09:15–10:00 IB window; at 11:00 or 13:30 IST it evaluates live as of that exact bar.
-    Returns dict with exact passed_count, failed_count, failed_items, passed_items, checks, verdict, stall_risk.
+
+def evaluate_post10_5checks(
+    window_bars,
+    eval_bar,
+    side: str,
+    ref_entry_px: float,
+    risk_dist: float,
+    fail_limit: int = DEFAULT_AUDIT_FAIL_LIMIT,
+    *,
+    daily_atr14: float = 0.0,
+    prev_close: float = 0.0,
+    prev_high: float = 0.0,
+    prev_low: float = 0.0,
+    prev_range: float = 0.0,
+    noise_sigma_by_min=None,
+    avg_vol_by_min=None,
+    nifty_sess_ctx=None,
+    deriv_ctx=None,
+    orb_high: float = 0.0,
+    orb_low: float = 0.0,
+):
+    """
+    Global Top 5 Institutional Anti-Stall Continuation Audit (100% Causal, Live at Any Run Time >= 10:00 IST):
+      G1. 14-Day Dynamic Noise-Area Escape      (Zarattini, Aziz & Barbon 2024 — Swiss Finance Institute)
+      G2. Forced-Hedging OI Wall & Futures Fuel (Live Upstox Option Chain OI Wall / PCR / ΔOI + Futures OI;
+                                                 falls back cleanly to Volume-Price Sponsorship Proxy in backtests)
+      G3. Overnight-vs-Intraday + ATR Fuel Left (Lou-Polk-Skouras 2019 JF + Gao-Han-Li-Zhou 2018 JFE)
+      G4. Order-Flow Persistence & Non-Climax   (HEC Montréal / Oxford / China OFI & Volume Persistence)
+      G5. Prior-Day Clear Air + Residual NIFTY RS (Market Profile + Crabel + NSE/EU Residual Leadership)
+
+    Evaluates strictly up to eval_bar (10:00, 11:00, 13:30, etc.) and returns exact failed_count (0..5) & failed_items.
     """
     sgn = 1 if side == "LONG" else -1
-    ibh = max(float(b["h"]) for b in window_bars)
-    ibl = min(float(b["l"]) for b in window_bars)
-    ibr = max(ibh - ibl, EPS)
-    ibo = float(window_bars[0]["o"])
-    ibc = float(eval_bar["c"])
+    day_high = max(float(b["h"]) for b in window_bars)
+    day_low = min(float(b["l"]) for b in window_bars)
+    day_rng = max(day_high - day_low, EPS)
+    day_open = float(window_bars[0]["o"])
+    cur_c = float(eval_bar["c"])
+    m_close = int(eval_bar["min_close"])
+    p_close = float(prev_close or day_open)
+    atr14 = float(daily_atr14 or 0.0)
+    if atr14 <= 0.0:
+        atr14 = max(day_open * 0.015, day_rng)
 
-    # C1: Shallow Hold (Top/Bottom 35% of Session Range 09:15..now)
-    pos_ib = ((ibc - ibl) / ibr) if side == "LONG" else ((ibh - ibc) / ibr)
-    c1 = (pos_ib >= 0.65)
+    # ------------------------------------------------------------------
+    # G1: 14-Day Dynamic Noise-Area Escape (Zarattini, Aziz & Barbon 2024)
+    # ------------------------------------------------------------------
+    sigma_t = None
+    if isinstance(noise_sigma_by_min, dict) and noise_sigma_by_min:
+        sigma_t = noise_sigma_by_min.get(m_close)
+        if sigma_t is None:
+            # Nearest historical clock slot <= m_close
+            cand = [k for k in noise_sigma_by_min.keys() if k <= m_close]
+            if cand:
+                sigma_t = noise_sigma_by_min[max(cand)]
+    if sigma_t is None or sigma_t <= 0.0:
+        elapsed_frac = max(0.08, min(1.0, (m_close - SESSION_OPEN_MIN) / 375.0))
+        sigma_t = 0.35 * (atr14 / max(p_close, EPS)) * math.sqrt(elapsed_frac)
+    sigma_t = max(float(sigma_t), 0.0020)  # floor 0.20% to avoid zero-noise distortion
+    upper_noise = max(day_open, p_close) * (1.0 + sigma_t)
+    lower_noise = min(day_open, p_close) * (1.0 - sigma_t)
+    if side == "LONG":
+        g1 = (cur_c > upper_noise)
+        g1_ref = max(day_open, p_close)
+        g1_mv_pct = ((cur_c / max(g1_ref, EPS)) - 1.0) * 100.0
+    else:
+        g1 = (cur_c < lower_noise)
+        g1_ref = min(day_open, p_close)
+        g1_mv_pct = (1.0 - (cur_c / max(g1_ref, EPS))) * 100.0
+    g1_val = f"{g1_mv_pct:+.2f}% vs {sigma_t*100:.2f}%"
 
-    # C2: VWAP Authority (>= 4 of last 6 completed 5m bars on right side + current bar on right side)
-    # At 10:00 IST the last 6 bars are 09:30–10:00; at 11:00 they are 10:30–11:00; at 13:30 they are 13:00–13:30.
+    # ------------------------------------------------------------------
+    # G2: Forced-Hedging Fuel (Live Upstox OI Wall / ΔOI / Futures OI; Proxy in Backtests)
+    # ------------------------------------------------------------------
+    if isinstance(deriv_ctx, dict) and deriv_ctx.get("live"):
+        pcr = float(deriv_ctx.get("pcr") or 0.0)
+        ce_chg = float(deriv_ctx.get("ce_oi_chg") or 0.0)
+        pe_chg = float(deriv_ctx.get("pe_oi_chg") or 0.0)
+        c_wall = float(deriv_ctx.get("call_wall") or 0.0)
+        p_wall = float(deriv_ctx.get("put_wall") or 0.0)
+        fut_oi_pct = float(deriv_ctx.get("fut_oi_chg_pct") or 0.0)
+        if side == "LONG":
+            wall_or_pcr = ((c_wall > 0.0 and cur_c >= c_wall * 0.997) or (pcr >= 0.85))
+            oi_flow_ok = ((pe_chg > ce_chg and pe_chg > 0.0) or (ce_chg < 0.0))
+            fut_ok = (fut_oi_pct >= 1.5) or (fut_oi_pct <= -1.5 and cur_c > day_open)
+            g2 = (wall_or_pcr and (oi_flow_ok or fut_ok)) or (oi_flow_ok and fut_ok)
+            w_str = f"CW {c_wall:.0f}" if c_wall > 0 else f"PCR {pcr:.2f}"
+        else:
+            wall_or_pcr = ((p_wall > 0.0 and cur_c <= p_wall * 1.003) or (0.0 < pcr <= 0.85))
+            oi_flow_ok = ((ce_chg > pe_chg and ce_chg > 0.0) or (pe_chg < 0.0))
+            fut_ok = (fut_oi_pct >= 1.5) or (fut_oi_pct <= -1.5 and cur_c < day_open)
+            g2 = (wall_or_pcr and (oi_flow_ok or fut_ok)) or (oi_flow_ok and fut_ok)
+            w_str = f"PW {p_wall:.0f}" if p_wall > 0 else f"PCR {pcr:.2f}"
+        g2_name = "OI Wall & Futures Fuel"
+        g2_val = f"PCR {pcr:.2f} · {w_str} · FutOI {fut_oi_pct:+.1f}%"
+    else:
+        # Causal Historical / Offline Proxy: directional volume skew + breakout follow-through
+        pos_v = sum(float(b["v"]) for b in window_bars if ((b["c"] >= b["o"]) if side == "LONG" else (b["c"] <= b["o"])))
+        neg_v = sum(float(b["v"]) for b in window_bars if ((b["c"] < b["o"]) if side == "LONG" else (b["c"] > b["o"])))
+        vol_skew = pos_v / max(neg_v, 1.0)
+        beyond_orb = (cur_c > orb_high) if (side == "LONG" and orb_high > 0) else ((cur_c < orb_low) if (side == "SHORT" and orb_low > 0) else ((cur_c - day_open) * sgn > 0))
+        g2 = (vol_skew >= 1.25) and beyond_orb
+        g2_name = "OI/Sponsorship Fuel"
+        g2_val = f"VolSkew {vol_skew:.2f}x (Proxy)"
+
+    # ------------------------------------------------------------------
+    # G3: Overnight-vs-Intraday Tug-of-War + ATR Fuel Remaining (JF 2019 + JFE 2018)
+    # ------------------------------------------------------------------
+    gap_atr = abs(day_open - p_close) / max(atr14, EPS)
+    intraday_mv = (cur_c - day_open) * sgn
+    total_mv = (cur_c - p_close) * sgn
+    intraday_share = (intraday_mv / max(total_mv, EPS)) if total_mv > 0 else (1.0 if intraday_mv > 0 else 0.0)
+    not_gap_fade = (gap_atr <= 0.65) and (intraday_mv > 0.0) and (intraday_share >= 0.45)
+
+    day_rng_atr = day_rng / max(atr14, EPS)
+    # Tight 0.25–0.75x ATR exhaustion guard at 10:00 IST, expanding smoothly for genuine afternoon runners (1.10x @ 13:30)
+    max_atr_cap = 0.75 + 0.55 * max(0.0, min(1.0, (m_close - AUDIT_START_MIN) / 330.0))
+    atr_fuel_ok = (0.25 <= day_rng_atr <= max_atr_cap)
+    g3 = not_gap_fade and atr_fuel_ok
+    g3_val = f"Gap {gap_atr:.2f}x · Rng {day_rng_atr:.2f}/{max_atr_cap:.2f}x ATR"
+
+    # ------------------------------------------------------------------
+    # G4: Order-Flow Persistence & Non-Climax Volume (HEC / Oxford / China OFI)
+    # ------------------------------------------------------------------
     post_open_bars = [b for b in window_bars if b["min_open"] >= SESSION_OPEN_MIN + 15] or window_bars
     recent_6 = post_open_bars[-6:]
+    # Non-climax volume persistence vs 14-day clock-slot average (or vs opening 15m baseline)
+    slot_ratios = []
+    if isinstance(avg_vol_by_min, dict) and avg_vol_by_min:
+        for b in recent_6:
+            hv = float(avg_vol_by_min.get(int(b["min_open"])) or 0.0)
+            if hv > 0.0:
+                slot_ratios.append(float(b["v"] or 0.0) / hv)
+    if slot_ratios:
+        vol_persist = sum(slot_ratios) / float(len(slot_ratios))
+        vol_ok = (vol_persist >= 1.15)
+        vp_str = f"Vol {vol_persist:.2f}x"
+    else:
+        open_3 = window_bars[:3]
+        avg_open_v = sum(float(b["v"] or 0.0) for b in open_3) / max(len(open_3), 1)
+        avg_rec_v = sum(float(b["v"] or 0.0) for b in recent_6) / max(len(recent_6), 1)
+        vol_persist = avg_rec_v / max(avg_open_v, EPS)
+        vol_ok = (vol_persist >= 0.40)
+        vp_str = f"VolRet {vol_persist*100:.0f}%"
+
     vw_ok = sum(1 for b in recent_6 if ((b["c"] > b["vwap"]) if side == "LONG" else (b["c"] < b["vwap"])))
     req_vw = min(4, len(recent_6))
-    c2 = ((ibc > eval_bar["vwap"]) if side == "LONG" else (ibc < eval_bar["vwap"])) and (vw_ok >= req_vw)
+    vwap_persist = ((cur_c > eval_bar["vwap"]) if side == "LONG" else (cur_c < eval_bar["vwap"])) and (vw_ok >= req_vw)
+    # Bar-level Order-Flow Imbalance (CLV * Volume) over last 6 bars
+    ofi_sum = 0.0
+    for b in recent_6:
+        br = max(float(b["h"]) - float(b["l"]), EPS)
+        clv = ((2.0 * float(b["c"]) - float(b["h"]) - float(b["l"])) / br)
+        ofi_sum += clv * float(b["v"] or 1.0)
+    ofi_ok = (ofi_sum * sgn > 0.0)
+    pos_range = ((cur_c - day_low) / day_rng) if side == "LONG" else ((day_high - cur_c) / day_rng)
+    shallow_hold = (pos_range >= 0.60)
+    g4 = vol_ok and vwap_persist and ofi_ok and shallow_hold
+    g4_val = f"{vp_str} · VWAP {vw_ok}/{len(recent_6)} · Hold {pos_range*100:.0f}%"
 
-    # C3: Directional Drive Body (>= 45% of Session Range from 09:15 open)
-    drive_ratio = ((ibc - ibo) * sgn) / ibr
-    c3 = (drive_ratio >= 0.45)
-
-    # C4: Smooth Trend Efficiency (Kaufman ER >= 0.35 across 09:15..now + 5m EMA9/EMA20 aligned)
-    net_mv = (ibc - ibo) * sgn
-    path_mv = sum(abs(float(b["c"]) - float(b["o"])) for b in window_bars)
-    er = net_mv / max(path_mv, EPS)
-    ema9 = float(eval_bar.get("ema9", ibc))
-    ema20 = float(eval_bar.get("ema20", ibc))
-    ema_ok = (ema9 > ema20) if side == "LONG" else (ema9 < ema20)
-    c4 = (er >= 0.35) and ema_ok
-
-    # C5: Expanding Progress Beyond 09:15–09:30 Range OR >= +0.40R Cushion
-    f3 = [b for b in window_bars if b["min_open"] < SESSION_OPEN_MIN + 15] or window_bars[:1]
-    cur_r = ((ibc - ref_entry_px) * sgn) / max(risk_dist, EPS)
+    # ------------------------------------------------------------------
+    # G5: Prior-Day Clear Air (PDH/PDL) + Residual Relative Strength vs NIFTY 50
+    # ------------------------------------------------------------------
+    p_hi = float(prev_high or 0.0)
+    p_lo = float(prev_low or 0.0)
     if side == "LONG":
-        f3_lvl = max(float(b["h"]) for b in f3)
-        c5 = (ibc >= f3_lvl) or (cur_r >= 0.40)
+        clear_air = (cur_c > p_hi) if p_hi > 0.0 else (cur_c > day_open)
+        ca_lbl = ">PDH" if clear_air else "<PDH"
     else:
-        f3_lvl = min(float(b["l"]) for b in f3)
-        c5 = (ibc <= f3_lvl) or (cur_r >= 0.40)
+        clear_air = (cur_c < p_lo) if p_lo > 0.0 else (cur_c < day_open)
+        ca_lbl = "<PDL" if clear_air else ">PDL"
+    nr_tag = " NR" if (prev_range > 0.0 and prev_range <= 0.85 * atr14) else ""
+
+    stock_rs_atr = intraday_mv / max(atr14, EPS)
+    rrs_spread = None
+    if isinstance(nifty_sess_ctx, dict) and nifty_sess_ctx.get("bars"):
+        nbars = nifty_sess_ctx["bars"]
+        nc = nbars.get(m_close)
+        if nc is None:
+            cand = [k for k in nbars.keys() if k <= m_close]
+            if cand:
+                nc = nbars[max(cand)]
+        if nc is not None and nifty_sess_ctx.get("open", 0.0) > 0.0:
+            nifty_rs_atr = ((float(nc) - float(nifty_sess_ctx["open"])) * sgn) / max(float(nifty_sess_ctx.get("atr14") or 1.0), EPS)
+            rrs_spread = stock_rs_atr - nifty_rs_atr
+    if rrs_spread is not None:
+        rrs_ok = (rrs_spread >= 0.15)
+        g5_val = f"{ca_lbl}{nr_tag} · RRS {rrs_spread:+.2f}"
+    else:
+        rrs_ok = (stock_rs_atr >= 0.25)
+        g5_val = f"{ca_lbl}{nr_tag} · RS {stock_rs_atr:+.2f} ATR"
+    g5 = clear_air and rrs_ok
 
     checks = [
-        {"id": "C1", "name": "Shallow Hold (>=65% Range)", "passed": c1, "val": f"{pos_ib*100:.0f}%"},
-        {"id": "C2", "name": "VWAP Auth (>=4/6 bars)",     "passed": c2, "val": f"{vw_ok}/{len(recent_6)}"},
-        {"id": "C3", "name": "Drive Body (>=45% Range)",   "passed": c3, "val": f"{drive_ratio*100:.0f}%"},
-        {"id": "C4", "name": "Smooth ER>=0.35 + EMA",      "passed": c4, "val": f"ER {er:.2f}"},
-        {"id": "C5", "name": "Progress >09:30 / +0.4R",    "passed": c5, "val": f"{cur_r:+.2f}R"},
+        {"id": "G1", "name": "14d Noise-Area Escape",       "passed": g1, "val": g1_val},
+        {"id": "G2", "name": g2_name,                       "passed": g2, "val": g2_val},
+        {"id": "G3", "name": "Tug-of-War + ATR Fuel",       "passed": g3, "val": g3_val},
+        {"id": "G4", "name": "OFI & Non-Climax Vol",        "passed": g4, "val": g4_val},
+        {"id": "G5", "name": "Clear Air + NIFTY RRS",       "passed": g5, "val": g5_val},
     ]
     failed_items = [f"{d['id']} {d['name']} ({d['val']})" for d in checks if not d["passed"]]
     passed_items = [f"{d['id']} {d['name']} ({d['val']})" for d in checks if d["passed"]]
@@ -744,11 +1042,13 @@ def evaluate_symbol_session(
     audit_action: str = "report",
     audit_fail_limit: int = DEFAULT_AUDIT_FAIL_LIMIT,
     live_audit: bool = True,
+    nifty_ctx=None,
+    deriv_ctx=None,
 ):
     """
     Evaluate ONE symbol on ONE trading session using 100% strictly causal bars (zero lookahead!).
     Keeps all existing RVOL + ORB + VWAP + Pullback + SL/T1/EMA20/EOD logic intact,
-    and layers the 5 post-10:00 IST anti-stall checks with exact Failed Count (0/5..5/5).
+    and layers the Global Top 5 post-10:00 IST anti-stall checks with exact Failed Count (0/5..5/5).
     """
     is_idx = (mode == "INDEX_OPTIONS")
     prof = SL_PROFILES.get(mode, SL_PROFILES["STOCK_FNO"])
@@ -794,9 +1094,14 @@ def evaluate_symbol_session(
         d_map = compute_daily_atr_by_session(d_bars)
         d_info = d_map.get(target_sess) or d_map.get("__LATEST__") or {}
 
-    daily_atr14 = float(d_info.get("daily_atr14") or 0.0)
+    daily_atr14 = float(d_info.get("daily_atr14") or d_info.get("atr14") or 0.0)
     prev_close = float(d_info.get("prev_close") or day_1m[0]["o"])
-    daily_atr_pct = float(d_info.get("daily_atr_pct") or ((daily_atr14 / max(prev_close, EPS)) * 100.0))
+    prev_high = float(d_info.get("prev_high") or 0.0)
+    prev_low = float(d_info.get("prev_low") or 0.0)
+    prev_range = float(d_info.get("prev_range") or (max(prev_high - prev_low, 0.0) if (prev_high > 0 and prev_low > 0) else 0.0))
+    daily_atr_pct = float(d_info.get("daily_atr_pct") or d_info.get("atr_pct") or ((daily_atr14 / max(prev_close, EPS)) * 100.0))
+    noise_sigma_by_min, avg_vol_by_min, _ = _compute_hist_intraday_profiles(bars_5m_all, target_sess, lookback_days=14)
+    nifty_sess_ctx = nifty_ctx.get(target_sess) if isinstance(nifty_ctx, dict) else None
 
     # Step 1: Opening Range Formation [09:15, 09:15 + orb_min)
     open_end = SESSION_OPEN_MIN + orb_min
@@ -891,10 +1196,17 @@ def evaluate_symbol_session(
         if m_close in ema20_15m_by_min:
             latest_ema20_15m = ema20_15m_by_min[m_close][1]
 
-        # Evaluate the 5 Post-10:00 Anti-Stall Checks cleanly once session reaches 10:00 IST
+        # Evaluate the Global Top 5 Post-10:00 Anti-Stall Checks cleanly once session reaches 10:00 IST
         if (not audit_res["evaluated"]) and m_close >= AUDIT_START_MIN and ib_bars_10am:
             ref_px = entry_px if entry_time else entry_trigger
-            audit_res = evaluate_post10_5checks(ib_bars_10am, b, side, ref_px, risk_dist, fail_limit=audit_fail_limit)
+            audit_res = evaluate_post10_5checks(
+                ib_bars_10am, b, side, ref_px, risk_dist, fail_limit=audit_fail_limit,
+                daily_atr14=daily_atr14, prev_close=prev_close, prev_high=prev_high,
+                prev_low=prev_low, prev_range=prev_range,
+                noise_sigma_by_min=noise_sigma_by_min, avg_vol_by_min=avg_vol_by_min,
+                nifty_sess_ctx=nifty_sess_ctx, deriv_ctx=deriv_ctx,
+                orb_high=orb_high, orb_low=orb_low,
+            )
 
         if state == "PENDING":
             if m_close > entry_cutoff_min:
@@ -1053,12 +1365,22 @@ def evaluate_symbol_session(
         ref_px = entry_px if entry_time else entry_trigger
         if live_audit:
             audit_res = evaluate_post10_5checks(
-                day_5m, day_5m[-1], side, ref_px, risk_dist, fail_limit=audit_fail_limit
+                day_5m, day_5m[-1], side, ref_px, risk_dist, fail_limit=audit_fail_limit,
+                daily_atr14=daily_atr14, prev_close=prev_close, prev_high=prev_high,
+                prev_low=prev_low, prev_range=prev_range,
+                noise_sigma_by_min=noise_sigma_by_min, avg_vol_by_min=avg_vol_by_min,
+                nifty_sess_ctx=nifty_sess_ctx, deriv_ctx=deriv_ctx,
+                orb_high=orb_high, orb_low=orb_low,
             )
         elif (not audit_res["evaluated"]) and ib_bars_10am:
             b10 = next((b for b in day_5m if b["min_close"] >= AUDIT_START_MIN), day_5m[-1])
             audit_res = evaluate_post10_5checks(
-                ib_bars_10am, b10, side, ref_px, risk_dist, fail_limit=audit_fail_limit
+                ib_bars_10am, b10, side, ref_px, risk_dist, fail_limit=audit_fail_limit,
+                daily_atr14=daily_atr14, prev_close=prev_close, prev_high=prev_high,
+                prev_low=prev_low, prev_range=prev_range,
+                noise_sigma_by_min=noise_sigma_by_min, avg_vol_by_min=avg_vol_by_min,
+                nifty_sess_ctx=nifty_sess_ctx, deriv_ctx=deriv_ctx,
+                orb_high=orb_high, orb_low=orb_low,
             )
 
     # Compute unrealized R if still open at snapshot time
@@ -1416,9 +1738,9 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
         <b style="color:#fca5a5;">{stall_audit_cnt} Stall Risk (&ge;3 Failed)</b>
       </div>
       <div style="margin-top:8px;padding:8px 10px;background:#0f172a;border:1px solid #1e293b;border-radius:6px;font-size:11px;color:#cbd5e1;line-height:1.5;">
-        <b style="color:#fef08a;">EXISTING ORB+VWAP PLAYBOOK + LIVE POST-10:00 5-CHECK ANTI-STALL AUDIT (Evaluated Live at Current Run Time &ge; 10:00 IST):</b>
-        <b>C1</b> Shallow Hold (&ge;65% Range) · <b>C2</b> VWAP Auth (&ge;4/6 recent 5m bars) · <b>C3</b> Drive Body (&ge;45% Range) ·
-        <b>C4</b> Smooth Efficiency (ER&ge;0.35 + 5m EMA9/20) · <b>C5</b> Progress &gt;09:30 / +0.40R. &nbsp;|&nbsp;
+        <b style="color:#fef08a;">EXISTING ORB+VWAP PLAYBOOK + GLOBAL TOP 5 LIVE ANTI-STALL AUDIT (Evaluated Live at Current Run Time &ge; 10:00 IST):</b>
+        <b>G1</b> 14d Noise-Area Escape (Zarattini 2024) · <b>G2</b> OI Wall / &Delta;OI &amp; Futures Fuel · <b>G3</b> Tug-of-War + ATR Fuel (0.25–0.75&times; ATR) ·
+        <b>G4</b> OFI Persistence &amp; Non-Climax Vol · <b>G5</b> Clear Air (PDH/PDL) + NIFTY RRS. &nbsp;|&nbsp;
         <b style="color:#6ee7b7;">Failed 0–2/5 = Confirmed All-Day Trend</b> · <b style="color:#fca5a5;">Failed 3–5/5 = Stall Risk (Exit / Tight SL)</b>.
       </div>
     </div>
@@ -1555,11 +1877,26 @@ def run_live_scan(args):
     if args.max_stocks > 0:
         targets = targets[:args.max_stocks]
 
-    from_1m = target_d - timedelta(days=24)  # >= 14 trading days for exact opening RVOL
+    from_1m = target_d - timedelta(days=24)  # >= 14 trading days for exact opening RVOL & 14d Noise Area
     inc_intra = (target_d >= now_ist.date())
-    print(f"[System 7] Fetching Upstox 1m + Daily data for {len(targets)} NSE symbols ({from_1m}..{target_d})...", flush=True)
+    print(f"[System 7] Fetching Upstox 1m + Daily data for {len(targets)} NSE symbols + NIFTY 50 benchmark ({from_1m}..{target_d})...", flush=True)
+
+    # Fetch NIFTY 50 benchmark once for Global Filter #5 (Residual Relative Strength vs NIFTY 50)
+    nifty_ctx = {}
+    try:
+        nb1m = fetch_upstox_candles(
+            FNO_INDEX_NAMES["NIFTY"], "1minute", from_1m, target_d,
+            include_intraday=inc_intra, cutoff_dt=cutoff_dt,
+        )
+        ndaily = fetch_upstox_candles(
+            FNO_INDEX_NAMES["NIFTY"], "day", from_1m - timedelta(days=35), target_d, include_intraday=False,
+        )
+        nifty_ctx = build_nifty_benchmark_ctx(nb1m, compute_daily_atr_by_session(ndaily) if ndaily else None)
+    except Exception:
+        nifty_ctx = {}
 
     results = []
+    bundle_by_sym = {}
     t0 = time.time()
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, max(1, len(targets)))) as ex:
         futs = [ex.submit(_fetch_symbol_bundle, t, from_1m, target_d, inc_intra, cutoff_dt) for t in targets]
@@ -1579,14 +1916,42 @@ def run_live_scan(args):
                     capital=args.capital, risk_pct_cap=args.risk_pct,
                     min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
                     audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
+                    nifty_ctx=nifty_ctx,
                 )
                 if ev:
                     results.append(ev)
+                    if ev.get("qualified"):
+                        bundle_by_sym[sym] = (b1m, dctx, tmeta, use_sess)
             except Exception:
                 continue
 
     print(f"[System 7] Scanned {len(results)}/{len(targets)} live NSE symbols in {time.time() - t0:.1f}s.", flush=True)
     selected = select_top_stocks_in_play(results, top_n=args.top_n)
+
+    # Enrich ONLY the Top-N selected stocks with LIVE Upstox Option Chain OI Wall + Futures OI (Global Filter #2)
+    if selected and inc_intra and (not args.date) and (not args.time):
+        def _enrich_one(row):
+            sym = row["symbol"]
+            tup = bundle_by_sym.get(sym)
+            if not tup:
+                return row
+            b1m, dctx, tmeta, use_sess = tup
+            deriv = fetch_live_derivatives_context(tmeta, float(row.get("ltp") or 0.0))
+            if not deriv:
+                return row
+            updated = evaluate_symbol_session(
+                sym, b1m, use_sess, mode=args.mode, orb_min=args.orb_min,
+                exit_style=args.exit_style, daily_ctx=dctx, target_meta=tmeta,
+                capital=args.capital, risk_pct_cap=args.risk_pct,
+                min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
+                audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
+                nifty_ctx=nifty_ctx, deriv_ctx=deriv,
+            )
+            return updated or row
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(selected))) as ex_d:
+            selected = list(ex_d.map(_enrich_one, selected))
+
     ex_style = args.exit_style or SL_PROFILES[args.mode]["default_exit"]
     print_console_report(selected, len(results), args.mode, snap_label, args.orb_min, ex_style)
 
@@ -1616,7 +1981,15 @@ def run_backtest(args):
     if args.max_stocks > 0:
         targets = targets[:args.max_stocks]
 
-    print(f"[System 7 BT] Loading Upstox 1m + Daily history for {len(targets)} NSE symbols ({from_d}..{to_d})...", flush=True)
+    print(f"[System 7 BT] Loading Upstox 1m + Daily history for {len(targets)} NSE symbols + NIFTY 50 ({from_d}..{to_d})...", flush=True)
+    nifty_ctx = {}
+    try:
+        nb1m = fetch_upstox_candles(FNO_INDEX_NAMES["NIFTY"], "1minute", fetch_from, to_d, include_intraday=False)
+        ndaily = fetch_upstox_candles(FNO_INDEX_NAMES["NIFTY"], "day", fetch_from - timedelta(days=35), to_d, include_intraday=False)
+        nifty_ctx = build_nifty_benchmark_ctx(nb1m, compute_daily_atr_by_session(ndaily) if ndaily else None)
+    except Exception:
+        nifty_ctx = {}
+
     bundles = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, max(1, len(targets)))) as ex:
         futs = [ex.submit(_fetch_symbol_bundle, t, fetch_from, to_d, False, None) for t in targets]
@@ -1645,7 +2018,7 @@ def run_backtest(args):
                 capital=args.capital, risk_pct_cap=args.risk_pct,
                 min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
                 audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
-                live_audit=False,
+                live_audit=False, nifty_ctx=nifty_ctx,
             )
             if ev and ev.get("qualified"):
                 day_res.append(ev)
