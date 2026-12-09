@@ -124,6 +124,7 @@ DEFAULT_ORB_MIN = 5           # 5-min ORB (highest Zarattini Sharpe); 15 also su
 DEFAULT_MIN_RVOL = 2.0        # >= 2.0x 14-day average opening volume ("Stocks in Play")
 DEFAULT_MIN_ATR_PCT = 1.20    # >= 1.2% daily ATR(14) for tradable intraday expansion
 DEFAULT_TOP_N = 10            # Focus ONLY on the top 10 highest-RVOL stocks of the day
+DEFAULT_MAX_REENTRIES = 1     # Allow 1 causal post-shakeout re-entry before 11:30 IST
 DEFAULT_RISK_PCT = 1.0        # Exact 1.0% account risk per trade
 DEFAULT_CAPITAL = 500000.0
 DEFAULT_WORKERS = 12
@@ -541,7 +542,8 @@ def fetch_upstox_candles(instrument_key: str, interval: str, from_d: date, to_d:
             if dt.date() > to_d:
                 continue
         else:
-            if cutoff_dt is not None and dt > cutoff_dt:
+            # Upstox 1m candle timestamp is bar-OPEN time: at cutoff 12:30, last completed bar is 12:29 (closes 12:30)
+            if cutoff_dt is not None and dt >= cutoff_dt:
                 continue
             m = dt.hour * 60 + dt.minute
             if m < SESSION_OPEN_MIN or m >= SESSION_CLOSE_MIN:
@@ -906,7 +908,9 @@ def evaluate_post10_5checks(
         g2_val = f"VolSkew {vol_skew:.2f}x (Proxy)"
 
     # ------------------------------------------------------------------
-    # G3: Overnight-vs-Intraday Tug-of-War + ATR Fuel Remaining (JF 2019 + JFE 2018)
+    # G3: Overnight-vs-Intraday Tug-of-War + Morning ATR Fuel (JF 2019 + JFE 2018)
+    #     Measure exhaustion strictly on 09:15–10:00 IB range so post-10:00 winners
+    #     are NEVER penalized for expanding in the trade's favor!
     # ------------------------------------------------------------------
     gap_atr = abs(day_open - p_close) / max(atr14, EPS)
     intraday_mv = (cur_c - day_open) * sgn
@@ -914,15 +918,23 @@ def evaluate_post10_5checks(
     intraday_share = (intraday_mv / max(total_mv, EPS)) if total_mv > 0 else (1.0 if intraday_mv > 0 else 0.0)
     not_gap_fade = (gap_atr <= 0.65) and (intraday_mv > 0.0) and (intraday_share >= 0.45)
 
+    ib_window = [b for b in window_bars if int(b["min_close"]) <= AUDIT_START_MIN] or window_bars
+    ib_high = max(float(b["h"]) for b in ib_window)
+    ib_low = min(float(b["l"]) for b in ib_window)
+    ib_rng_atr = max(ib_high - ib_low, EPS) / max(atr14, EPS)
     day_rng_atr = day_rng / max(atr14, EPS)
-    # Tight 0.25–0.75x ATR exhaustion guard at 10:00 IST, expanding smoothly for genuine afternoon runners (1.10x @ 13:30)
-    max_atr_cap = 0.75 + 0.55 * max(0.0, min(1.0, (m_close - AUDIT_START_MIN) / 330.0))
-    atr_fuel_ok = (0.25 <= day_rng_atr <= max_atr_cap)
+    # Post-10:00 winners that empirically break past 10:00 IB in trend direction prove fuel was NOT exhausted
+    post10_expanded = (
+        (m_close > AUDIT_START_MIN)
+        and ((cur_c > ib_high) if side == "LONG" else (cur_c < ib_low))
+        and (intraday_mv >= 0.50 * atr14)
+    )
+    atr_fuel_ok = (0.25 <= ib_rng_atr <= 0.75) or (post10_expanded and day_rng_atr >= 0.25)
     g3 = not_gap_fade and atr_fuel_ok
-    g3_val = f"Gap {gap_atr:.2f}x · Rng {day_rng_atr:.2f}/{max_atr_cap:.2f}x ATR"
+    g3_val = f"Gap {gap_atr:.2f}x · IB {ib_rng_atr:.2f}x · Day {day_rng_atr:.2f}x ATR"
 
     # ------------------------------------------------------------------
-    # G4: Order-Flow Persistence & Non-Climax Volume (HEC / Oxford / China OFI)
+    # G4: Order-Flow Persistence & Structure Hold (Lunch-Hour & Flag Resilient)
     # ------------------------------------------------------------------
     post_open_bars = [b for b in window_bars if b["min_open"] >= SESSION_OPEN_MIN + 15] or window_bars
     recent_6 = post_open_bars[-6:]
@@ -935,7 +947,7 @@ def evaluate_post10_5checks(
                 slot_ratios.append(float(b["v"] or 0.0) / hv)
     if slot_ratios:
         vol_persist = sum(slot_ratios) / float(len(slot_ratios))
-        vol_ok = (vol_persist >= 1.15)
+        vol_ok = (vol_persist >= 1.00)
         vp_str = f"Vol {vol_persist:.2f}x"
     else:
         open_3 = window_bars[:3]
@@ -957,11 +969,15 @@ def evaluate_post10_5checks(
     ofi_ok = (ofi_sum * sgn > 0.0)
     pos_range = ((cur_c - day_low) / day_rng) if side == "LONG" else ((day_high - cur_c) / day_rng)
     shallow_hold = (pos_range >= 0.60)
-    g4 = vol_ok and vwap_persist and ofi_ok and shallow_hold
+    pinned_extreme = (pos_range >= 0.80)
+    # Require intact trend structure (VWAP + Hold >= 60%) AND at least one flow/dominance proof
+    # (prevents false stall alerts during quiet NSE lunch hours or healthy bull/bear flags)
+    g4 = vwap_persist and shallow_hold and (vol_ok or ofi_ok or pinned_extreme)
     g4_val = f"{vp_str} · VWAP {vw_ok}/{len(recent_6)} · Hold {pos_range*100:.0f}%"
 
     # ------------------------------------------------------------------
     # G5: Prior-Day Clear Air (PDH/PDL) + Residual Relative Strength vs NIFTY 50
+    #     Dominant institutional leadership (RRS >= +0.75) overrides inside-day PDH/PDL.
     # ------------------------------------------------------------------
     p_hi = float(prev_high or 0.0)
     p_lo = float(prev_low or 0.0)
@@ -987,11 +1003,16 @@ def evaluate_post10_5checks(
             rrs_spread = stock_rs_atr - nifty_rs_atr
     if rrs_spread is not None:
         rrs_ok = (rrs_spread >= 0.15)
-        g5_val = f"{ca_lbl}{nr_tag} · RRS {rrs_spread:+.2f}"
+        dominant_leader = (rrs_spread >= 0.75)
+        g5 = (clear_air and rrs_ok) or dominant_leader
+        ldr_tag = " Leader" if ((not clear_air) and dominant_leader) else ""
+        g5_val = f"{ca_lbl}{nr_tag} ·{ldr_tag} RRS {rrs_spread:+.2f}"
     else:
         rrs_ok = (stock_rs_atr >= 0.25)
-        g5_val = f"{ca_lbl}{nr_tag} · RS {stock_rs_atr:+.2f} ATR"
-    g5 = clear_air and rrs_ok
+        dominant_leader = (stock_rs_atr >= 0.85)
+        g5 = (clear_air and rrs_ok) or dominant_leader
+        ldr_tag = " Leader" if ((not clear_air) and dominant_leader) else ""
+        g5_val = f"{ca_lbl}{nr_tag} ·{ldr_tag} RS {stock_rs_atr:+.2f} ATR"
 
     checks = [
         {"id": "G1", "name": "14d Noise-Area Escape",       "passed": g1, "val": g1_val},
@@ -1044,6 +1065,7 @@ def evaluate_symbol_session(
     live_audit: bool = True,
     nifty_ctx=None,
     deriv_ctx=None,
+    max_reentries: int = DEFAULT_MAX_REENTRIES,
 ):
     """
     Evaluate ONE symbol on ONE trading session using 100% strictly causal bars (zero lookahead!).
@@ -1167,7 +1189,7 @@ def evaluate_symbol_session(
     )
     atr_5m_by_open = {b["min_open"]: a for b, a in zip(day_5m, atr_5m_series)}
 
-    state = "PENDING"  # PENDING -> ACTIVE | IN_TREND -> SL_HIT | TRAIL_EXIT | EOD_EXIT | EXPIRED
+    state = "PENDING"  # PENDING -> ACTIVE | IN_TREND -> WAIT_REENTRY -> SL_HIT | TRAIL_EXIT | EOD_EXIT | EXPIRED
     entry_time = ""
     entry_px = entry_trigger
     active_sl = spot_sl
@@ -1178,6 +1200,11 @@ def evaluate_symbol_session(
     exit_px = 0.0
     exit_reason = ""
     realized_r = 0.0
+    prior_realized_r = 0.0
+    reentry_count = 0
+    first_sl_time = ""
+    first_sl_px = 0.0
+    reentry_watching = False
     setup_kind = "ORB BREAKOUT"
     pullback_time = ""
     pullback_px = 0.0
@@ -1236,11 +1263,17 @@ def evaluate_symbol_session(
                 # Conservative same-bar adverse check (if entry bar itself whipped straight to SL!)
                 same_bar_sl = (bl <= active_sl and bc < entry_px) if side == "LONG" else (bh >= active_sl and bc > entry_px)
                 if same_bar_sl:
-                    state = "SL_HIT"
+                    prior_realized_r = round(prior_realized_r - 1.0, 2)
+                    realized_r = prior_realized_r
                     exit_time = b["ts_lbl"]
                     exit_px = active_sl
                     exit_reason = f"SL hit ({active_sl:.2f})"
-                    realized_r = -1.0
+                    if reentry_count < max_reentries and m_close < entry_cutoff_min:
+                        first_sl_time = exit_time
+                        first_sl_px = exit_px
+                        state = "WAIT_REENTRY"
+                        continue
+                    state = "SL_HIT"
                     break
 
                 # Update favorable excursion on entry bar
@@ -1254,6 +1287,52 @@ def evaluate_symbol_session(
                     active_sl = entry_px
                     sl_stage = "BE LOCK (0R)"
 
+        elif state == "WAIT_REENTRY":
+            # 1 Causal Re-Entry after early morning shakeout (before 11:30 IST)
+            if m_close > entry_cutoff_min:
+                state = "SL_HIT"
+                exit_time = first_sl_time
+                exit_px = first_sl_px
+                realized_r = prior_realized_r
+                exit_reason = f"SL hit ({first_sl_px:.2f}) · No reclaim before {entry_cutoff_min // 60:02d}:{entry_cutoff_min % 60:02d}"
+                break
+            # Strict reclaim: 5m bar CLOSES back past ORB trigger, on right side of VWAP, in trend direction
+            reclaimed = (
+                (bc >= entry_trigger and bc > bvw and bc > bo)
+                if side == "LONG"
+                else (bc <= entry_trigger and bc < bvw and bc < bo)
+            )
+            if reclaimed:
+                # If >= 10:00 IST, require causal 5-Check Audit to be TREND OK (not STALL RISK) before re-entering
+                reentry_audit_ok = True
+                if m_close >= AUDIT_START_MIN:
+                    causal_window = [xb for xb in day_5m if int(xb["min_close"]) <= m_close]
+                    re_aud = evaluate_post10_5checks(
+                        causal_window, b, side, bc, risk_dist, fail_limit=audit_fail_limit,
+                        daily_atr14=daily_atr14, prev_close=prev_close, prev_high=prev_high,
+                        prev_low=prev_low, prev_range=prev_range,
+                        noise_sigma_by_min=noise_sigma_by_min, avg_vol_by_min=avg_vol_by_min,
+                        nifty_sess_ctx=nifty_sess_ctx, deriv_ctx=deriv_ctx,
+                        orb_high=orb_high, orb_low=orb_low,
+                    )
+                    reentry_audit_ok = not re_aud["stall_risk"]
+                if reentry_audit_ok:
+                    reentry_count += 1
+                    entry_px = round_tick(bc, 0)
+                    spot_sl, tgt_1, risk_dist, risk_pct, sl_basis = compute_exact_sl_and_targets(
+                        entry_px, daily_atr14, side, mode, orb_high, orb_low
+                    )
+                    active_sl = spot_sl
+                    sl_stage = "INIT"
+                    t1_booked = False
+                    peak_r = 0.0
+                    entry_time = b["ts_lbl"]
+                    exit_time = ""
+                    exit_px = 0.0
+                    exit_reason = ""
+                    setup_kind = "RE-ENTRY (2ND)"
+                    state = "ACTIVE"
+
         elif state in ("ACTIVE", "IN_TREND"):
             # 1. CONSERVATIVE SL CHECK FIRST (SL-before-Target guarantees honest backtest!)
             sl_hit = (bl <= active_sl) if side == "LONG" else (bh >= active_sl)
@@ -1263,17 +1342,28 @@ def evaluate_symbol_session(
                 rem_r = ((active_sl - entry_px) * sgn) / max(risk_dist, EPS)
                 if t1_booked:
                     # 50% booked at +2.0R, 50% exited at active_sl (BE or profit lock)
-                    realized_r = round(0.5 * 2.0 + 0.5 * rem_r, 2)
+                    realized_r = round(prior_realized_r + 0.5 * 2.0 + 0.5 * rem_r, 2)
                     state = "TRAIL_EXIT"
                     exit_reason = f"50% @ +2.0R + 50% @ {sl_stage} ({active_sl:.2f})"
                 elif sl_stage != "INIT":
-                    realized_r = round(rem_r, 2)
+                    realized_r = round(prior_realized_r + rem_r, 2)
                     state = "TRAIL_EXIT"
                     exit_reason = f"Protected {sl_stage} hit ({active_sl:.2f}, Peak +{peak_r:.1f}R)"
                 else:
-                    realized_r = -1.0
+                    prior_realized_r = round(prior_realized_r - 1.0, 2)
+                    realized_r = prior_realized_r
+                    if reentry_count < max_reentries and m_close < entry_cutoff_min:
+                        first_sl_time = exit_time
+                        first_sl_px = exit_px
+                        exit_reason = f"SL hit ({active_sl:.2f})"
+                        state = "WAIT_REENTRY"
+                        continue
                     state = "SL_HIT"
-                    exit_reason = f"SL hit ({active_sl:.2f})"
+                    exit_reason = (
+                        f"Re-Entry SL hit ({active_sl:.2f}) · Net {realized_r:+.1f}R"
+                        if reentry_count > 0
+                        else f"SL hit ({active_sl:.2f})"
+                    )
                 break
 
             # 1b. Optional 10:00 IST Auto-Action (only if user selects --audit-action exit_10 or tight_sl; default 'report' keeps existing logic untouched)
@@ -1282,7 +1372,8 @@ def evaluate_symbol_session(
                 if audit_action == "exit_10":
                     exit_time = b["ts_lbl"]
                     exit_px = bc
-                    realized_r = round((0.5 * 2.0 + 0.5 * cur_r_10) if t1_booked else cur_r_10, 2)
+                    leg_r = (0.5 * 2.0 + 0.5 * cur_r_10) if t1_booked else cur_r_10
+                    realized_r = round(prior_realized_r + leg_r, 2)
                     state = "STALL_EXIT_10AM"
                     exit_reason = f"10:00 Stall Exit (Failed {audit_res['failed_count']}/5)"
                     break
@@ -1314,7 +1405,7 @@ def evaluate_symbol_session(
                         exit_time = b["ts_lbl"]
                         exit_px = bc
                         rem_r = ((bc - entry_px) * sgn) / max(risk_dist, EPS)
-                        realized_r = round(0.5 * 2.0 + 0.5 * rem_r, 2)
+                        realized_r = round(prior_realized_r + 0.5 * 2.0 + 0.5 * rem_r, 2)
                         state = "TRAIL_EXIT"
                         exit_reason = f"50% @ +2.0R + 50% 15m EMA20 exit ({e20_15:.2f})"
                         break
@@ -1329,7 +1420,8 @@ def evaluate_symbol_session(
                 exit_time = b["ts_lbl"]
                 exit_px = bc
                 end_r = ((bc - entry_px) * sgn) / max(risk_dist, EPS)
-                realized_r = round((0.5 * 2.0 + 0.5 * end_r) if t1_booked else end_r, 2)
+                leg_r = (0.5 * 2.0 + 0.5 * end_r) if t1_booked else end_r
+                realized_r = round(prior_realized_r + leg_r, 2)
                 state = "EOD_EXIT"
                 exit_reason = f"Intraday EOD Square-Off @ {b['ts_lbl']} IST"
                 break
@@ -1357,6 +1449,15 @@ def evaluate_symbol_session(
             else:
                 state = "IN_TREND"
 
+    # If snapshot ended while waiting for a pre-11:30 re-entry, display honestly as SL_HIT (with watch flag)
+    if state == "WAIT_REENTRY":
+        reentry_watching = True
+        state = "SL_HIT"
+        exit_time = first_sl_time
+        exit_px = first_sl_px
+        realized_r = prior_realized_r
+        exit_reason = f"SL hit ({first_sl_px:.2f}) · Watching 1x Re-Entry till {entry_cutoff_min // 60:02d}:{entry_cutoff_min % 60:02d}"
+
     # Live / Snapshot 5-Check Audit as of current run time (whenever session >= 10:00 IST):
     # - In live scans & point-in-time snapshots (live_audit=True), re-evaluate on all bars 09:15..now so running
     #   at 10:00, 11:00, or 13:30 always shows the exact LIVE failed count & failed items as of that run time.
@@ -1383,13 +1484,14 @@ def evaluate_symbol_session(
                 orb_high=orb_high, orb_low=orb_low,
             )
 
-    # Compute unrealized R if still open at snapshot time
-    cur_move_r = round(((ltp - entry_px) * sgn) / max(risk_dist, EPS), 2) if state in ("ACTIVE", "IN_TREND") else realized_r
+    # Compute honest NET unrealized R (including any prior -1.0R morning shakeout if re-entered!)
+    cur_leg_r = round(((ltp - entry_px) * sgn) / max(risk_dist, EPS), 2) if state in ("ACTIVE", "IN_TREND") else 0.0
     cur_move_pct = round(((ltp - entry_px) * sgn / max(entry_px, EPS)) * 100.0, 2) if entry_time else 0.0
-    if state in ("ACTIVE", "IN_TREND") and t1_booked:
-        blended_open_r = round(0.5 * 2.0 + 0.5 * cur_move_r, 2)
+    if state in ("ACTIVE", "IN_TREND"):
+        leg_blended = (0.5 * 2.0 + 0.5 * cur_leg_r) if t1_booked else cur_leg_r
+        blended_open_r = round(prior_realized_r + leg_blended, 2)
     else:
-        blended_open_r = cur_move_r
+        blended_open_r = round(realized_r, 2)
 
     # Exact Option Strike + Exact 1%-Risk Position Sizing
     strike_info = None
@@ -1457,6 +1559,10 @@ def evaluate_symbol_session(
         "exit_px": round(exit_px, 2),
         "exit_reason": exit_reason,
         "realized_r": round(realized_r, 2),
+        "prior_realized_r": round(prior_realized_r, 2),
+        "reentry_count": reentry_count,
+        "first_sl_time": first_sl_time,
+        "reentry_watching": reentry_watching,
         "strike_info": strike_info,
         "qty_label": qty_label,
         "risk_inr": risk_inr,
@@ -1561,6 +1667,10 @@ def print_console_report(selected, total_scanned: int, mode: str, snap_label: st
         st_lbl = r["status"]
         if st_lbl == "ACTIVE" and r["setup_kind"] == "2ND-CHANCE PULLBACK":
             st_lbl = "ACTIVE(PB)"
+        elif st_lbl == "ACTIVE" and r.get("reentry_count", 0) > 0:
+            st_lbl = "ACTIVE(RE)"
+        elif st_lbl == "IN_TREND" and r.get("reentry_count", 0) > 0:
+            st_lbl = "IN_TREND(RE)"
         fail_str = f"{r['audit_failed_count']}/5" if r.get("audit_evaluated") else "WAIT"
         e_str = f"{r['entry_px']:.2f}"
         sl_str = f"{r['spot_sl']:.2f}"
@@ -1596,11 +1706,18 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
 
     def _badge(r):
         st = r["status"]
+        re_n = int(r.get("reentry_count") or 0)
+        re_tag = f" · Re-Entry after {r.get('first_sl_time')} SL (-1R)" if re_n > 0 else ""
         if st == "ACTIVE":
-            sub = "🎯 2ND-CHANCE PULLBACK" if r["setup_kind"] == "2ND-CHANCE PULLBACK" else "⚡ ORB BREAKOUT"
+            if r["setup_kind"] == "2ND-CHANCE PULLBACK":
+                sub = "🎯 2ND-CHANCE PULLBACK"
+            elif re_n > 0:
+                sub = "🔁 2ND RE-ENTRY"
+            else:
+                sub = "⚡ ORB BREAKOUT"
             return (
                 f"<span style='display:inline-block;padding:2px 7px;border-radius:4px;background:#064e3b;color:#fef08a;border:1px solid #34d399;font-weight:700;'>★ ACTIVE — ENTER NOW</span>"
-                f"<div style='font-size:10.5px;color:#86efac;margin-top:3px;'>{sub} @ {html_lib.escape(r['entry_time'])} IST</div>"
+                f"<div style='font-size:10.5px;color:#86efac;margin-top:3px;'>{sub} @ {html_lib.escape(r['entry_time'])} IST{html_lib.escape(re_tag)}</div>"
             )
         if st == "PENDING":
             ord_t = "Buy-Stop" if r["side"] == "LONG" else "Sell-Stop"
@@ -1612,7 +1729,7 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             note = "50% Booked @ +2R · SL at BE" if r["t1_booked"] else f"Triggered @ {r['entry_time']} IST · Trail to T1/BE"
             return (
                 f"<span style='display:inline-block;padding:2px 7px;border-radius:4px;background:#0c4a6e;color:#7dd3fc;border:1px solid #38bdf8;font-weight:700;'>🔥 IN TREND — HOLD / TRAIL</span>"
-                f"<div style='font-size:10.5px;color:#bae6fd;margin-top:3px;'>{html_lib.escape(note)}</div>"
+                f"<div style='font-size:10.5px;color:#bae6fd;margin-top:3px;'>{html_lib.escape(note + re_tag)}</div>"
             )
         if st == "STALL_EXIT_10AM":
             return (
@@ -1622,12 +1739,17 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
         if st in ("TRAIL_EXIT", "EOD_EXIT"):
             return (
                 f"<span style='display:inline-block;padding:2px 7px;border-radius:4px;background:#064e3b;color:#6ee7b7;border:1px solid #10b981;font-weight:700;'>✅ {st.replace('_', ' ')} @ {html_lib.escape(r['exit_time'])}</span>"
-                f"<div style='font-size:10.5px;color:#a7f3d0;margin-top:3px;'>@ {r['exit_px']:.2f} · {html_lib.escape(r['exit_reason'])}</div>"
+                f"<div style='font-size:10.5px;color:#a7f3d0;margin-top:3px;'>@ {r['exit_px']:.2f} · {html_lib.escape(r['exit_reason'] + re_tag)}</div>"
             )
         if st == "SL_HIT":
+            sub_sl = (
+                f"@ {r['exit_px']:.2f} (-1.0R) · Watching 1x Re-Entry till 11:30"
+                if r.get("reentry_watching")
+                else f"@ {r['exit_px']:.2f} ({r['realized_r']:+.1f}R) · Stay Out"
+            )
             return (
                 f"<span style='display:inline-block;padding:2px 7px;border-radius:4px;background:#450a0a;color:#fca5a5;border:1px solid #ef4444;font-weight:700;'>⛔ SL HIT @ {html_lib.escape(r['exit_time'])}</span>"
-                f"<div style='font-size:10.5px;color:#fca5a5;margin-top:3px;'>@ {r['exit_px']:.2f} (-1.0R) · Stay Out</div>"
+                f"<div style='font-size:10.5px;color:#fca5a5;margin-top:3px;'>{html_lib.escape(sub_sl)}</div>"
             )
         return (
             f"<span style='display:inline-block;padding:2px 7px;border-radius:4px;background:#1e293b;color:#94a3b8;font-weight:700;'>⌛ EXPIRED</span>"
@@ -1738,9 +1860,9 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
         <b style="color:#fca5a5;">{stall_audit_cnt} Stall Risk (&ge;3 Failed)</b>
       </div>
       <div style="margin-top:8px;padding:8px 10px;background:#0f172a;border:1px solid #1e293b;border-radius:6px;font-size:11px;color:#cbd5e1;line-height:1.5;">
-        <b style="color:#fef08a;">EXISTING ORB+VWAP PLAYBOOK + GLOBAL TOP 5 LIVE ANTI-STALL AUDIT (Evaluated Live at Current Run Time &ge; 10:00 IST):</b>
-        <b>G1</b> 14d Noise-Area Escape (Zarattini 2024) · <b>G2</b> OI Wall / &Delta;OI &amp; Futures Fuel · <b>G3</b> Tug-of-War + ATR Fuel (0.25–0.75&times; ATR) ·
-        <b>G4</b> OFI Persistence &amp; Non-Climax Vol · <b>G5</b> Clear Air (PDH/PDL) + NIFTY RRS. &nbsp;|&nbsp;
+        <b style="color:#fef08a;">EXISTING ORB+VWAP PLAYBOOK (+1x PRE-11:30 RE-ENTRY) + GLOBAL TOP 5 LIVE ANTI-STALL AUDIT (&ge; 10:00 IST):</b>
+        <b>G1</b> 14d Noise-Area Escape (Zarattini 2024) · <b>G2</b> OI Wall / &Delta;OI &amp; Futures Fuel · <b>G3</b> Tug-of-War + Morning IB ATR Fuel (0.25–0.75&times; / Post-10 Expansion) ·
+        <b>G4</b> Structure Hold + OFI/Vol (Lunch-Resilient) · <b>G5</b> Clear Air (PDH/PDL) or Leader RRS (&ge;+0.75). &nbsp;|&nbsp;
         <b style="color:#6ee7b7;">Failed 0–2/5 = Confirmed All-Day Trend</b> · <b style="color:#fca5a5;">Failed 3–5/5 = Stall Risk (Exit / Tight SL)</b>.
       </div>
     </div>
@@ -1916,7 +2038,7 @@ def run_live_scan(args):
                     capital=args.capital, risk_pct_cap=args.risk_pct,
                     min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
                     audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
-                    nifty_ctx=nifty_ctx,
+                    nifty_ctx=nifty_ctx, max_reentries=args.max_reentries,
                 )
                 if ev:
                     results.append(ev)
@@ -1945,7 +2067,7 @@ def run_live_scan(args):
                 capital=args.capital, risk_pct_cap=args.risk_pct,
                 min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
                 audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
-                nifty_ctx=nifty_ctx, deriv_ctx=deriv,
+                nifty_ctx=nifty_ctx, deriv_ctx=deriv, max_reentries=args.max_reentries,
             )
             return updated or row
 
@@ -2018,7 +2140,7 @@ def run_backtest(args):
                 capital=args.capital, risk_pct_cap=args.risk_pct,
                 min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
                 audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
-                live_audit=False, nifty_ctx=nifty_ctx,
+                live_audit=False, nifty_ctx=nifty_ctx, max_reentries=args.max_reentries,
             )
             if ev and ev.get("qualified"):
                 day_res.append(ev)
@@ -2077,6 +2199,8 @@ def main():
     p.add_argument("--min-rvol", type=float, default=DEFAULT_MIN_RVOL, help="Minimum Opening Relative Volume multiple (default: 2.0)")
     p.add_argument("--min-atr-pct", type=float, default=DEFAULT_MIN_ATR_PCT, help="Minimum 14-day Daily ATR %% (default: 1.2)")
     p.add_argument("--top-n", type=int, default=DEFAULT_TOP_N, help="Top N highest-RVOL Stocks in Play per day (default: 10)")
+    p.add_argument("--max-reentries", type=int, default=DEFAULT_MAX_REENTRIES, choices=[0, 1],
+                   help="Max causal post-shakeout re-entries before 11:30 IST (default: 1; set 0 to disable)")
     p.add_argument("--capital", type=float, default=DEFAULT_CAPITAL, help="Trading capital in INR for 1%% exact sizing (default: 500000)")
     p.add_argument("--risk-pct", type=float, default=DEFAULT_RISK_PCT, help="Exact %% account risk per trade (default: 1.0)")
     p.add_argument("--max-stocks", type=int, default=0, help="Limit scanned stocks (0 = ALL active NSE F&O stocks)")
