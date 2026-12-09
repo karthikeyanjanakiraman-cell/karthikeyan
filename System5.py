@@ -90,7 +90,7 @@ except ImportError:
 # ==============================================================================
 IST = timezone(timedelta(hours=5, minutes=30))
 SESSION_OPEN_MIN = 9 * 60 + 15        # 09:15 IST
-AUDIT_START_MIN = 10 * 60 + 0         # 10:00 IST — start running & audit all 5 post-10:00 checks
+AUDIT_START_MIN = 9 * 30 + 0         # 10:00 IST — start running & audit all 5 post-10:00 checks
 SESSION_CLOSE_MIN = 15 * 60 + 30      # 15:30 IST
 DEFAULT_ENTRY_CUTOFF_MIN = 11 * 60 + 30  # 11:30 IST — no fresh ORB breakouts after morning flow
 PULLBACK_CUTOFF_MIN = 12 * 60 + 30    # 12:30 IST — SMB 2nd-chance pullback window
@@ -129,7 +129,7 @@ DEFAULT_TOP_N = 10            # Focus ONLY on the top 10 highest-RVOL stocks of 
 DEFAULT_MAX_REENTRIES = 1     # Allow 1 causal post-shakeout re-entry before 11:30 IST
 DEFAULT_RISK_PCT = 1.0        # Exact 1.0% account risk per trade
 DEFAULT_CAPITAL = 500000.0
-DEFAULT_WORKERS = 12
+DEFAULT_WORKERS = 24
 
 # Mode-specific mathematical SL bounds (pure volatility-scaled, zero guesswork)
 SL_PROFILES = {
