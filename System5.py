@@ -118,16 +118,18 @@ SMTP_SSL_PORT = 465
 
 VALID_MODES = ("STOCK_FNO", "CASH_EQUITY", "INDEX_OPTIONS")
 VALID_AUDIT_ACTIONS = ("report", "exit_10", "tight_sl")
-DEFAULT_START_TIME = "09:30"  # Start running live scanner & 5-check audit after 10:00 IST
+VALID_RVOL_MODES = ("both", "open", "session")
+DEFAULT_RVOL_MODE = "both"    # Capture BOTH 09:15-09:20 Opening Catalysts AND post-09:20 Session Surge movers
+DEFAULT_START_TIME = "10:00"  # Start running live scanner & 5-check audit after 10:00 IST
 DEFAULT_AUDIT_FAIL_LIMIT = 3  # >= 3 failed items out of 5 = STALL WARNING
 DEFAULT_ORB_MIN = 5           # 5-min ORB (highest Zarattini Sharpe); 15 also supported
-DEFAULT_MIN_RVOL = 2.0        # >= 2.0x 14-day average opening volume ("Stocks in Play")
+DEFAULT_MIN_RVOL = 2.0        # >= 2.0x 14-day average volume ("Stocks in Play")
 DEFAULT_MIN_ATR_PCT = 1.20    # >= 1.2% daily ATR(14) for tradable intraday expansion
 DEFAULT_TOP_N = 10            # Focus ONLY on the top 10 highest-RVOL stocks of the day
 DEFAULT_MAX_REENTRIES = 1     # Allow 1 causal post-shakeout re-entry before 11:30 IST
 DEFAULT_RISK_PCT = 1.0        # Exact 1.0% account risk per trade
 DEFAULT_CAPITAL = 500000.0
-DEFAULT_WORKERS = 24
+DEFAULT_WORKERS = 12
 
 # Mode-specific mathematical SL bounds (pure volatility-scaled, zero guesswork)
 SL_PROFILES = {
@@ -731,6 +733,31 @@ def compute_opening_rvol(bars_1m, target_sess: str, orb_min: int = DEFAULT_ORB_M
     return round(today_vol / max(avg_vol, EPS), 2), today_vol, avg_vol, len(prior_vols)
 
 
+def compute_cumulative_rvol(bars_1m, target_sess: str, cutoff_min: int, lookback_days: int = 14):
+    """
+    Strictly Causal Cumulative Session Relative Volume (09:15 -> cutoff_min):
+      CumRVOL = Today's cumulative volume in [09:15, cutoff_min)
+                / Mean cumulative volume in [09:15, cutoff_min) across prior 14 sessions.
+    Catches institutional movers (e.g. post-09:20 breakouts) whose volume surges AFTER the first 5m candle.
+    Returns (cum_rvol: float, today_cum_vol: float, avg_hist_cum_vol: float, hist_days_used: int).
+    """
+    end_m = max(SESSION_OPEN_MIN + 1, min(int(cutoff_min), SESSION_CLOSE_MIN))
+    vol_by_sess = {}
+    for b in bars_1m:
+        m = int(b["min"])
+        if SESSION_OPEN_MIN <= m < end_m:
+            s = b["sess"]
+            vol_by_sess[s] = vol_by_sess.get(s, 0.0) + float(b["v"] or 0.0)
+
+    today_vol = float(vol_by_sess.get(target_sess, 0.0))
+    prior_sessions = sorted(s for s in vol_by_sess.keys() if s < target_sess)[-lookback_days:]
+    prior_vols = [vol_by_sess[s] for s in prior_sessions if vol_by_sess[s] > 0.0]
+    if not prior_vols or today_vol <= 0.0:
+        return 0.0, today_vol, 0.0, len(prior_vols)
+    avg_vol = sum(prior_vols) / float(len(prior_vols))
+    return round(today_vol / max(avg_vol, EPS), 2), today_vol, avg_vol, len(prior_vols)
+
+
 def compute_exact_sl_and_targets(entry_px: float, daily_atr14: float, side: str, mode: str,
                                  orb_high: float, orb_low: float):
     """
@@ -1066,6 +1093,7 @@ def evaluate_symbol_session(
     nifty_ctx=None,
     deriv_ctx=None,
     max_reentries: int = DEFAULT_MAX_REENTRIES,
+    rvol_mode: str = DEFAULT_RVOL_MODE,
 ):
     """
     Evaluate ONE symbol on ONE trading session using 100% strictly causal bars (zero lookahead!).
@@ -1145,7 +1173,21 @@ def evaluate_symbol_session(
     orb_range = max(orb_high - orb_low, EPS)
     orb_body_pct = abs(orb_close - orb_open) / orb_range
 
-    rvol, today_open_vol, avg_open_vol, hist_days = compute_opening_rvol(hist_1m, target_sess, orb_min=orb_min)
+    open_rvol, today_open_vol, avg_open_vol, hist_days = compute_opening_rvol(hist_1m, target_sess, orb_min=orb_min)
+    # Causal Cumulative Session RVOL:
+    # - In live/snapshot scans (live_audit=True): uses [09:15, current last bar] (exact point-in-time).
+    # - In full-day backtests (live_audit=False): caps strictly at 10:00 IST so afternoon volume NEVER leaks!
+    last_1m_end = int(day_1m[-1]["min"]) + 1
+    cum_rvol_end = last_1m_end if live_audit else min(last_1m_end, AUDIT_START_MIN)
+    cum_rvol, today_cum_vol, _, _ = compute_cumulative_rvol(hist_1m, target_sess, cutoff_min=cum_rvol_end)
+
+    rmode = (rvol_mode or DEFAULT_RVOL_MODE).lower()
+    if rmode == "open":
+        rvol = open_rvol
+    elif rmode == "session":
+        rvol = cum_rvol
+    else:
+        rvol = round(max(open_rvol, cum_rvol), 2)
 
     # Stock-in-Play eligibility check
     last_bar = day_5m[-1]
@@ -1157,25 +1199,60 @@ def evaluate_symbol_session(
         if rvol < min_rvol:
             return {
                 "symbol": symbol, "session": target_sess, "qualified": False,
-                "reject_reason": f"RVOL {rvol:.2f}x < {min_rvol:.1f}x",
-                "rvol": rvol, "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "day_chg_pct": day_chg_pct,
+                "reject_reason": f"RVOL {rvol:.2f}x (Open {open_rvol:.1f}x / Sess {cum_rvol:.1f}x) < {min_rvol:.1f}x",
+                "rvol": rvol, "open_rvol": open_rvol, "cum_rvol": cum_rvol,
+                "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "day_chg_pct": day_chg_pct,
             }
         if daily_atr_pct < min_atr_pct:
             return {
                 "symbol": symbol, "session": target_sess, "qualified": False,
                 "reject_reason": f"Daily ATR {daily_atr_pct:.2f}% < {min_atr_pct:.1f}%",
-                "rvol": rvol, "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "day_chg_pct": day_chg_pct,
+                "rvol": rvol, "open_rvol": open_rvol, "cum_rvol": cum_rvol,
+                "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "day_chg_pct": day_chg_pct,
             }
 
-    # 1st Candle Direction Lock (Green = LONG only, Red = SHORT only, Doji = SKIP)
-    if orb_body_pct < 0.10 or abs(orb_close - orb_open) < TICK_SIZE:
-        return {
-            "symbol": symbol, "session": target_sess, "qualified": False,
-            "reject_reason": "Opening candle Doji (no directional bias)",
-            "rvol": rvol, "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "day_chg_pct": day_chg_pct,
-        }
+    post_bars = [b for b in day_5m if b["min_open"] >= open_end]
+    is_doji = (orb_body_pct < 0.10 or abs(orb_close - orb_open) < TICK_SIZE)
+    # Classic Opening Catalyst: Opening 5m RVOL qualified & non-Doji -> 100% original 1st-candle direction lock
+    # Post-09:20 Session Surge: Woke up AFTER 09:20 (quiet open or opening Doji, but Cum Session RVOL >= min_rvol)
+    is_session_surge = (not is_idx) and (rmode != "open") and (cum_rvol >= min_rvol) and ((open_rvol < min_rvol) or is_doji)
+    rvol_source = "SESSION" if is_session_surge else ("SESSION" if (cum_rvol > open_rvol and rmode != "open") else "OPEN")
+    eff_entry_cutoff = max(entry_cutoff_min, PULLBACK_CUTOFF_MIN) if is_session_surge else entry_cutoff_min
 
-    side = "LONG" if orb_close > orb_open else "SHORT"
+    if not is_session_surge:
+        # 1st Candle Direction Lock (Green = LONG only, Red = SHORT only, Doji = SKIP)
+        if is_doji:
+            return {
+                "symbol": symbol, "session": target_sess, "qualified": False,
+                "reject_reason": "Opening candle Doji (no directional bias)",
+                "rvol": rvol, "open_rvol": open_rvol, "cum_rvol": cum_rvol,
+                "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "day_chg_pct": day_chg_pct,
+            }
+        side = "LONG" if orb_close > orb_open else "SHORT"
+    else:
+        # Strictly causal direction for post-09:20 Session Surge movers:
+        # Lock to the FIRST 5m bar that cleanly breaks ORB High/Low with VWAP alignment (before 12:30 IST).
+        side = None
+        up_trig = round_tick(orb_high + TICK_SIZE, 1)
+        dn_trig = round_tick(orb_low - TICK_SIZE, -1)
+        for pb in post_bars:
+            if int(pb["min_close"]) > eff_entry_cutoff:
+                break
+            if float(pb["h"]) >= up_trig and float(pb["c"]) > float(pb["vwap"]) and float(pb["c"]) > orb_high:
+                side = "LONG"
+                break
+            if float(pb["l"]) <= dn_trig and float(pb["c"]) < float(pb["vwap"]) and float(pb["c"]) < orb_low:
+                side = "SHORT"
+                break
+        if side is None:
+            # Still coiling inside ORB with elevated session volume: infer current live bias from LTP vs VWAP/Open
+            if ltp > vwap_now and ltp >= orb_open:
+                side = "LONG"
+            elif ltp < vwap_now and ltp <= orb_open:
+                side = "SHORT"
+            else:
+                side = "LONG" if ltp >= orb_open else "SHORT"
+
     sgn = 1 if side == "LONG" else -1
     entry_trigger = round_tick(orb_high + TICK_SIZE, 1) if side == "LONG" else round_tick(orb_low - TICK_SIZE, -1)
     spot_sl, tgt_1, risk_dist, risk_pct, sl_basis = compute_exact_sl_and_targets(
@@ -1183,7 +1260,6 @@ def evaluate_symbol_session(
     )
 
     # Step 2–4: Strictly Causal Bar-by-Bar Execution & Exit Replay (after opening range!)
-    post_bars = [b for b in day_5m if b["min_open"] >= open_end]
     atr_5m_series = compute_wilder_atr(
         [b["h"] for b in day_5m], [b["l"] for b in day_5m], [b["c"] for b in day_5m], period=14
     )
@@ -1205,7 +1281,7 @@ def evaluate_symbol_session(
     first_sl_time = ""
     first_sl_px = 0.0
     reentry_watching = False
-    setup_kind = "ORB BREAKOUT"
+    setup_kind = "SESSION SURGE" if is_session_surge else "ORB BREAKOUT"
     pullback_time = ""
     pullback_px = 0.0
     latest_ema20_15m = 0.0
@@ -1236,9 +1312,9 @@ def evaluate_symbol_session(
             )
 
         if state == "PENDING":
-            if m_close > entry_cutoff_min:
+            if m_close > eff_entry_cutoff:
                 state = "EXPIRED"
-                exit_reason = f"No breakout before {entry_cutoff_min // 60:02d}:{entry_cutoff_min % 60:02d} IST"
+                exit_reason = f"No breakout before {eff_entry_cutoff // 60:02d}:{eff_entry_cutoff % 60:02d} IST"
                 break
             # Trigger check: exact ORB break + VWAP alignment (zero fakeout wicks!)
             triggered = (
@@ -1246,6 +1322,19 @@ def evaluate_symbol_session(
                 if side == "LONG"
                 else (bl <= entry_trigger and bc < bvw and bc < orb_mid)
             )
+            # For post-09:20 Session Surge breakouts after 10:00 IST, require causal 5-Check Audit to be TREND OK
+            if triggered and is_session_surge and m_close >= AUDIT_START_MIN:
+                causal_win = [xb for xb in day_5m if int(xb["min_close"]) <= m_close]
+                ss_aud = evaluate_post10_5checks(
+                    causal_win, b, side, entry_trigger, risk_dist, fail_limit=audit_fail_limit,
+                    daily_atr14=daily_atr14, prev_close=prev_close, prev_high=prev_high,
+                    prev_low=prev_low, prev_range=prev_range,
+                    noise_sigma_by_min=noise_sigma_by_min, avg_vol_by_min=avg_vol_by_min,
+                    nifty_sess_ctx=nifty_sess_ctx, deriv_ctx=deriv_ctx,
+                    orb_high=orb_high, orb_low=orb_low,
+                )
+                if ss_aud["stall_risk"]:
+                    triggered = False
             if triggered:
                 # Realistic fill: exact trigger price (or bar open if gapped past trigger)
                 if side == "LONG":
@@ -1526,7 +1615,12 @@ def evaluate_symbol_session(
         "setup_kind": setup_kind,
         "status": state,
         "rvol": rvol,
+        "open_rvol": open_rvol,
+        "cum_rvol": cum_rvol,
+        "rvol_source": rvol_source,
+        "is_session_surge": is_session_surge,
         "today_open_vol": int(today_open_vol),
+        "today_cum_vol": int(today_cum_vol),
         "hist_days_rvol": hist_days,
         "daily_atr14": round(daily_atr14, 2),
         "daily_atr_pct": round(daily_atr_pct, 2),
@@ -1578,14 +1672,56 @@ def evaluate_symbol_session(
     }
 
 
-def select_top_stocks_in_play(results, top_n: int = DEFAULT_TOP_N):
+def select_top_stocks_in_play(results, top_n: int = DEFAULT_TOP_N, rvol_mode: str = DEFAULT_RVOL_MODE):
     """
-    Zarattini-Barbon-Aziz Top-N Selection:
-      Keep ONLY qualified Stocks in Play, ranked strictly by Opening RVOL descending.
+    Balanced Top-N Institutional Selection:
+      - rvol_mode == 'open'    : Top N strictly by Opening 5m/15m RVOL descending.
+      - rvol_mode == 'session' : Top N strictly by Cumulative Session RVOL (09:15..now) descending.
+      - rvol_mode == 'both'    : Guaranteed balanced blend — Top ~60% by Opening RVOL + Top ~40%
+                                 distinct stocks by Cumulative Session RVOL, so 1-candle opening spikes
+                                 can NEVER crowd out sustained post-09:20 institutional movers (e.g. NAUKRI/TATAELXSI)!
     """
     quals = [r for r in (results or []) if r and r.get("qualified")]
-    quals.sort(key=lambda x: (float(x.get("rvol") or 0.0), float(x.get("daily_atr_pct") or 0.0)), reverse=True)
-    return quals[:max(1, int(top_n or DEFAULT_TOP_N))]
+    n = max(1, int(top_n or DEFAULT_TOP_N))
+    rmode = (rvol_mode or DEFAULT_RVOL_MODE).lower()
+    if rmode == "open":
+        quals.sort(key=lambda x: (float(x.get("open_rvol", x.get("rvol")) or 0.0), float(x.get("daily_atr_pct") or 0.0)), reverse=True)
+        return quals[:n]
+    if rmode == "session":
+        quals.sort(key=lambda x: (float(x.get("cum_rvol", x.get("rvol")) or 0.0), float(x.get("daily_atr_pct") or 0.0)), reverse=True)
+        return quals[:n]
+
+    # Balanced "both" mode: reserve ~60% slots for Opening RVOL catalysts & ~40% for Cumulative Session RVOL movers
+    open_quota = max(1, int(math.ceil(n * 0.60)))
+    by_open = sorted(quals, key=lambda x: (float(x.get("open_rvol", x.get("rvol")) or 0.0), float(x.get("cum_rvol") or 0.0)), reverse=True)
+    by_sess = sorted(quals, key=lambda x: (float(x.get("cum_rvol", x.get("rvol")) or 0.0), float(x.get("open_rvol") or 0.0)), reverse=True)
+
+    picked = []
+    seen = set()
+    for r in by_open:
+        if len(picked) >= open_quota:
+            break
+        sym = r["symbol"]
+        if sym not in seen:
+            seen.add(sym)
+            picked.append(r)
+    for r in by_sess:
+        if len(picked) >= n:
+            break
+        sym = r["symbol"]
+        if sym not in seen:
+            seen.add(sym)
+            picked.append(r)
+    for r in by_open:
+        if len(picked) >= n:
+            break
+        sym = r["symbol"]
+        if sym not in seen:
+            seen.add(sym)
+            picked.append(r)
+
+    picked.sort(key=lambda x: (float(x.get("rvol") or 0.0), float(x.get("cum_rvol") or 0.0)), reverse=True)
+    return picked[:n]
 
 
 # ==============================================================================
@@ -1669,8 +1805,12 @@ def print_console_report(selected, total_scanned: int, mode: str, snap_label: st
             st_lbl = "ACTIVE(PB)"
         elif st_lbl == "ACTIVE" and r.get("reentry_count", 0) > 0:
             st_lbl = "ACTIVE(RE)"
+        elif st_lbl == "ACTIVE" and r.get("is_session_surge"):
+            st_lbl = "ACTIVE(SS)"
         elif st_lbl == "IN_TREND" and r.get("reentry_count", 0) > 0:
             st_lbl = "IN_TREND(RE)"
+        elif st_lbl == "IN_TREND" and r.get("is_session_surge"):
+            st_lbl = "IN_TREND(SS)"
         fail_str = f"{r['audit_failed_count']}/5" if r.get("audit_evaluated") else "WAIT"
         e_str = f"{r['entry_px']:.2f}"
         sl_str = f"{r['spot_sl']:.2f}"
@@ -1678,8 +1818,9 @@ def print_console_report(selected, total_scanned: int, mode: str, snap_label: st
         e20_str = f"{r['trail_ema20_15m']:.2f}" if r["trail_ema20_15m"] > 0 else "--"
         mv_str = f"{r['move_r']:+.2f}R" if r["entry_time"] else "WAIT"
         stk = r["strike_info"]["contract"] if r.get("strike_info") else "CASH"
+        rvol_tag = "S" if r.get("rvol_source") == "SESSION" else "O"
         print(
-            f"{r['symbol']:<11} {r['rvol']:>4.1f}x {r['action_label']:<8} {st_lbl:<15} {fail_str:>5} "
+            f"{r['symbol']:<11} {r['rvol']:>4.1f}{rvol_tag} {r['action_label']:<8} {st_lbl:<15} {fail_str:>5} "
             f"{e_str:>9} {sl_str:>9} {t1_str:>9} {e20_str:>9} {r['ltp']:>9.2f} {mv_str:>7}  {stk} | {r['qty_label']}"
         )
         if r.get("audit_evaluated"):
@@ -1708,11 +1849,14 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
         st = r["status"]
         re_n = int(r.get("reentry_count") or 0)
         re_tag = f" · Re-Entry after {r.get('first_sl_time')} SL (-1R)" if re_n > 0 else ""
+        ss_tag = " · Session Surge" if r.get("is_session_surge") else ""
         if st == "ACTIVE":
             if r["setup_kind"] == "2ND-CHANCE PULLBACK":
                 sub = "🎯 2ND-CHANCE PULLBACK"
             elif re_n > 0:
                 sub = "🔁 2ND RE-ENTRY"
+            elif r.get("is_session_surge"):
+                sub = "🚀 SESSION SURGE"
             else:
                 sub = "⚡ ORB BREAKOUT"
             return (
@@ -1721,15 +1865,16 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             )
         if st == "PENDING":
             ord_t = "Buy-Stop" if r["side"] == "LONG" else "Sell-Stop"
+            cut_lbl = "12:30" if r.get("is_session_surge") else "11:30"
             return (
                 f"<span style='display:inline-block;padding:2px 7px;border-radius:4px;background:#1e3a8a;color:#bfdbfe;border:1px solid #60a5fa;font-weight:700;'>⏳ PENDING ORDER</span>"
-                f"<div style='font-size:10.5px;color:#93c5fd;margin-top:3px;'>Place {ord_t} @ <b>{r['entry_trigger']:.2f}</b> (cancel 11:30)</div>"
+                f"<div style='font-size:10.5px;color:#93c5fd;margin-top:3px;'>Place {ord_t} @ <b>{r['entry_trigger']:.2f}</b> (cancel {cut_lbl}){html_lib.escape(ss_tag)}</div>"
             )
         if st == "IN_TREND":
             note = "50% Booked @ +2R · SL at BE" if r["t1_booked"] else f"Triggered @ {r['entry_time']} IST · Trail to T1/BE"
             return (
                 f"<span style='display:inline-block;padding:2px 7px;border-radius:4px;background:#0c4a6e;color:#7dd3fc;border:1px solid #38bdf8;font-weight:700;'>🔥 IN TREND — HOLD / TRAIL</span>"
-                f"<div style='font-size:10.5px;color:#bae6fd;margin-top:3px;'>{html_lib.escape(note + re_tag)}</div>"
+                f"<div style='font-size:10.5px;color:#bae6fd;margin-top:3px;'>{html_lib.escape(note + ss_tag + re_tag)}</div>"
             )
         if st == "STALL_EXIT_10AM":
             return (
@@ -1798,11 +1943,16 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             if r["trail_ema20_15m"] > 0
             else f"EOD <b>{html_lib.escape(r['eod_time'])}</b>"
         )
+        open_rv = float(r.get("open_rvol", r["rvol"]) or 0.0)
+        cum_rv = float(r.get("cum_rvol", r["rvol"]) or 0.0)
+        rv_sub = f"O:{open_rv:.1f}x · S:{cum_rv:.1f}x"
+        rv_col = "#c084fc" if r.get("is_session_surge") else "#38bdf8"
         rows_html.append(
             f"<tr style='background:#0f172a;border-bottom:1px solid #1e293b;'>"
             f"<td style='padding:8px 6px;'><div style='font-weight:700;color:#fef08a;font-size:13px;'>{html_lib.escape(r['symbol'])}</div>"
             f"<div style='font-size:10px;color:#94a3b8;'>ORB {r['orb_low']:.2f}–{r['orb_high']:.2f} · ATR {r['daily_atr_pct']:.1f}%</div></td>"
-            f"<td style='padding:8px 6px;text-align:center;'><div style='font-weight:700;color:#38bdf8;font-size:13px;'>{r['rvol']:.1f}x</div>"
+            f"<td style='padding:8px 6px;text-align:center;'><div style='font-weight:700;color:{rv_col};font-size:13px;'>{r['rvol']:.1f}x</div>"
+            f"<div style='font-size:9.5px;color:#94a3b8;'>{rv_sub}</div>"
             f"<div style='font-size:10px;color:{dir_c};font-weight:700;'>{html_lib.escape(r['action_label'])}</div></td>"
             f"<td style='padding:8px 6px;'>{_badge(r)}</td>"
             f"<td style='padding:8px 6px;min-width:190px;'>{_audit_cell(r)}</td>"
@@ -1860,7 +2010,7 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
         <b style="color:#fca5a5;">{stall_audit_cnt} Stall Risk (&ge;3 Failed)</b>
       </div>
       <div style="margin-top:8px;padding:8px 10px;background:#0f172a;border:1px solid #1e293b;border-radius:6px;font-size:11px;color:#cbd5e1;line-height:1.5;">
-        <b style="color:#fef08a;">EXISTING ORB+VWAP PLAYBOOK (+1x PRE-11:30 RE-ENTRY) + GLOBAL TOP 5 LIVE ANTI-STALL AUDIT (&ge; 10:00 IST):</b>
+        <b style="color:#fef08a;">DUAL RVOL (OPENING + CUMULATIVE SESSION) ORB+VWAP (+1x RE-ENTRY) + GLOBAL TOP 5 LIVE ANTI-STALL AUDIT (&ge; 10:00 IST):</b>
         <b>G1</b> 14d Noise-Area Escape (Zarattini 2024) · <b>G2</b> OI Wall / &Delta;OI &amp; Futures Fuel · <b>G3</b> Tug-of-War + Morning IB ATR Fuel (0.25–0.75&times; / Post-10 Expansion) ·
         <b>G4</b> Structure Hold + OFI/Vol (Lunch-Resilient) · <b>G5</b> Clear Air (PDH/PDL) or Leader RRS (&ge;+0.75). &nbsp;|&nbsp;
         <b style="color:#6ee7b7;">Failed 0–2/5 = Confirmed All-Day Trend</b> · <b style="color:#fca5a5;">Failed 3–5/5 = Stall Risk (Exit / Tight SL)</b>.
@@ -2039,6 +2189,7 @@ def run_live_scan(args):
                     min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
                     audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
                     nifty_ctx=nifty_ctx, max_reentries=args.max_reentries,
+                    rvol_mode=args.rvol_mode,
                 )
                 if ev:
                     results.append(ev)
@@ -2048,7 +2199,7 @@ def run_live_scan(args):
                 continue
 
     print(f"[System 7] Scanned {len(results)}/{len(targets)} live NSE symbols in {time.time() - t0:.1f}s.", flush=True)
-    selected = select_top_stocks_in_play(results, top_n=args.top_n)
+    selected = select_top_stocks_in_play(results, top_n=args.top_n, rvol_mode=args.rvol_mode)
 
     # Enrich ONLY the Top-N selected stocks with LIVE Upstox Option Chain OI Wall + Futures OI (Global Filter #2)
     if selected and inc_intra and (not args.date) and (not args.time):
@@ -2068,6 +2219,7 @@ def run_live_scan(args):
                 min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
                 audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
                 nifty_ctx=nifty_ctx, deriv_ctx=deriv, max_reentries=args.max_reentries,
+                rvol_mode=args.rvol_mode,
             )
             return updated or row
 
@@ -2141,10 +2293,11 @@ def run_backtest(args):
                 min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
                 audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
                 live_audit=False, nifty_ctx=nifty_ctx, max_reentries=args.max_reentries,
+                rvol_mode=args.rvol_mode,
             )
             if ev and ev.get("qualified"):
                 day_res.append(ev)
-        top_day = select_top_stocks_in_play(day_res, top_n=args.top_n)
+        top_day = select_top_stocks_in_play(day_res, top_n=args.top_n, rvol_mode=args.rvol_mode)
         all_trades.extend(top_day)
         last_selected = top_day
 
@@ -2196,7 +2349,9 @@ def main():
                    help="Post-10:00 action when >=3/5 checks fail: 'report' (keep existing logic & flag failed count in email, default), 'exit_10', or 'tight_sl'")
     p.add_argument("--audit-fail-limit", type=int, default=DEFAULT_AUDIT_FAIL_LIMIT, choices=[1, 2, 3, 4, 5],
                    help="Failed-check count out of 5 that triggers STALL RISK warning/action (default: 3)")
-    p.add_argument("--min-rvol", type=float, default=DEFAULT_MIN_RVOL, help="Minimum Opening Relative Volume multiple (default: 2.0)")
+    p.add_argument("--min-rvol", type=float, default=DEFAULT_MIN_RVOL, help="Minimum Relative Volume multiple (default: 2.0)")
+    p.add_argument("--rvol-mode", default=DEFAULT_RVOL_MODE, choices=VALID_RVOL_MODES,
+                   help="RVOL discovery mode: 'both' (Opening + Cumulative Session RVOL blend, default), 'open' (09:15-09:20 only), or 'session' (09:15-now only)")
     p.add_argument("--min-atr-pct", type=float, default=DEFAULT_MIN_ATR_PCT, help="Minimum 14-day Daily ATR %% (default: 1.2)")
     p.add_argument("--top-n", type=int, default=DEFAULT_TOP_N, help="Top N highest-RVOL Stocks in Play per day (default: 10)")
     p.add_argument("--max-reentries", type=int, default=DEFAULT_MAX_REENTRIES, choices=[0, 1],
