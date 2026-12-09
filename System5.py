@@ -118,7 +118,7 @@ SMTP_SSL_PORT = 465
 
 VALID_MODES = ("STOCK_FNO", "CASH_EQUITY", "INDEX_OPTIONS")
 VALID_AUDIT_ACTIONS = ("report", "exit_10", "tight_sl")
-DEFAULT_START_TIME = "10:00"  # Start running live scanner & 5-check audit after 10:00 IST
+DEFAULT_START_TIME = "09:30"  # Start running live scanner & 5-check audit after 10:00 IST
 DEFAULT_AUDIT_FAIL_LIMIT = 3  # >= 3 failed items out of 5 = STALL WARNING
 DEFAULT_ORB_MIN = 5           # 5-min ORB (highest Zarattini Sharpe); 15 also supported
 DEFAULT_MIN_RVOL = 2.0        # >= 2.0x 14-day average opening volume ("Stocks in Play")
@@ -127,7 +127,7 @@ DEFAULT_TOP_N = 10            # Focus ONLY on the top 10 highest-RVOL stocks of 
 DEFAULT_MAX_REENTRIES = 1     # Allow 1 causal post-shakeout re-entry before 11:30 IST
 DEFAULT_RISK_PCT = 1.0        # Exact 1.0% account risk per trade
 DEFAULT_CAPITAL = 500000.0
-DEFAULT_WORKERS = 12
+DEFAULT_WORKERS = 24
 
 # Mode-specific mathematical SL bounds (pure volatility-scaled, zero guesswork)
 SL_PROFILES = {
