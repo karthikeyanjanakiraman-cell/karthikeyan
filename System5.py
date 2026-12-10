@@ -122,7 +122,7 @@ VALID_RVOL_MODES = ("both", "open", "session")
 DEFAULT_RVOL_MODE = "both"    # Capture BOTH 09:15-09:20 Opening Catalysts AND post-09:20 Session Surge movers
 DEFAULT_START_TIME = "10:00"  # Start running live scanner & 5-check audit after 10:00 IST
 DEFAULT_AUDIT_FAIL_LIMIT = 3  # >= 3 failed items out of 5 = STALL WARNING
-DEFAULT_ORB_MIN = 5           # 5-min ORB (highest Zarattini Sharpe); 15 also supported
+DEFAULT_ORB_MIN = 15           # 5-min ORB (highest Zarattini Sharpe); 15 also supported
 DEFAULT_MIN_RVOL = 2.0        # >= 2.0x 14-day average volume ("Stocks in Play")
 DEFAULT_MIN_ATR_PCT = 1.20    # >= 1.2% daily ATR(14) for tradable intraday expansion
 DEFAULT_TOP_N = 10            # Focus ONLY on the top 10 highest-RVOL stocks of the day
