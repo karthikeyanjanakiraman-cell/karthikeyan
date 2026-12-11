@@ -186,16 +186,19 @@ NSE_SECTOR_GROUPS = {
     ],
     "CAPITAL_DEFENCE": [
         "LT", "SIEMENS", "ABB", "CGPOWER", "CUMMINSIND", "BHEL", "HAL", "BEL", "MAZDOCK",
-        "BDL", "SOLARINDS", "ASTRAL", "POLYCAB", "KEI", "HAVELLS", "VOLTAS", "BLUESTARCO",
-        "CROMPTON", "SUPREMEIND", "THERMAX", "AIAENG", "TIMKEN", "SCHAEFFLER",
+        "BDL", "SOLARINDS", "THERMAX", "AIAENG", "TIMKEN", "SCHAEFFLER", "COCHINSHIP", "GRSE",
+    ],
+    "PIPES_DURABLES": [
+        "SUPREMEIND", "ASTRAL", "POLYCAB", "KEI", "HAVELLS", "VOLTAS", "BLUESTARCO",
+        "CROMPTON", "WHIRLPOOL", "PGEL",
     ],
     "FMCG": [
         "HINDUNILVR", "ITC", "NESTLEIND", "BRITANNIA", "TATACONSUM", "DABUR", "GODREJCP",
         "MARICO", "COLPAL", "VBL", "UBL", "UNITDSPR", "PATANJALI",
     ],
     "RETAIL_PAINTS": [
-        "TITAN", "TRENT", "DMART", "ASIANPAINT", "BERGEPAINT", "PIDILITIND", "PAGEIND",
-        "ABFRL", "KALYANKJIL", "BATAINDIA", "WHIRLPOOL",
+        "TITAN", "TRENT", "DMART", "VMM", "ASIANPAINT", "BERGEPAINT", "PIDILITIND", "PAGEIND",
+        "ABFRL", "KALYANKJIL", "BATAINDIA",
     ],
     "HOSP_PLATFORM": [
         "INDHOTEL", "INDIGO", "IRCTC", "GMRAIRPORT", "SWIGGY", "ZOMATO", "ETERNAL",
@@ -1940,28 +1943,30 @@ def evaluate_9pillar_scorecard(
     # PILLAR 4: Entry Timing Quality (Not Too Early, Not Too Late) [0..5]
     # ==========================================================================
     ref_px = entry_px if entry_px > 0.0 else cur_c
-    # S4.1 VWAP Disparity (BIAS / 이격도) Over-Extension Cap (<= 2.2x 5m-ATR & <= 1.8% from VWAP)
+    # S4.1 VWAP Disparity (BIAS / 이격도) Over-Extension Cap (<= 2.4x 5m-ATR, <= 1.85% from VWAP, & NOT >105% ATR exhausted!)
     vw_dist = abs(ref_px - cur_vwap)
     vw_disp_atr = vw_dist / max(a5, EPS)
     vw_disp_pct = (vw_dist / max(cur_vwap, EPS)) * 100.0
-    s4_1 = (vw_disp_atr <= 2.4) and (vw_disp_pct <= 1.85)
-    # S4.2 Tight Pre-Breakout Coil OR Patient VWAP Flag (NEVER chasing >105% exhausted Daily ATR!)
+    s4_1 = (vw_disp_atr <= 2.4) and (vw_disp_pct <= 1.85) and (not atr_exhausted)
+    # S4.2 Tight Pre-Breakout Coil OR Confirmed VWAP Pullback (NEVER un-pulled-back WAIT VWAP FLAG or >105% ATR!)
     orb_atr_r = orb_range / max(atr14, EPS) if orb_range > 0.0 else 0.5
-    s4_2 = (not atr_exhausted) and ((orb_atr_r <= 0.85) or ("PULLBACK" in playbook) or ("FLAG" in playbook) or ("TRAP" in playbook))
+    s4_2 = (not atr_exhausted) and ((orb_atr_r <= 0.85) or ("PULLBACK" in playbook) or ("TRAP" in playbook))
     # S4.3 Confirmed Close Breakout / Retest (not blind intrabar poke)
     s4_3 = (strategy != "classic") or (pos_range >= 0.60)
     # S4.4 Tight Structural Risk Envelope (risk_pct <= 1.40% for F&O / <= 1.25% cash)
     max_r_pct = 1.40 if mode == "STOCK_FNO" else (0.85 if mode == "INDEX_OPTIONS" else 1.25)
     s4_4 = (risk_pct <= max_r_pct) and (risk_dist > 0.0)
-    # S4.5 Confirmed Resumption on Right Side of VWAP (no falling-knife entry)
-    s4_5 = cur_vw_ok and (((cur_c >= cur_o) if side == "LONG" else (cur_c <= cur_o)) or (state in ("ACTIVE", "IN_TREND", "TRAIL_EXIT", "EOD_EXIT")))
+    # S4.5 Confirmed Resumption on Right Side of VWAP (no falling-knife entry; honest pause vs VWAP label!)
+    bar_dir_ok = ((cur_c >= cur_o) if side == "LONG" else (cur_c <= cur_o))
+    s4_5 = cur_vw_ok and (bar_dir_ok or (state in ("ACTIVE", "IN_TREND", "TRAIL_EXIT", "EOD_EXIT")))
+    s4_5_det = "Right-Side VWAP" if s4_5 else ("Below/Against VWAP" if not cur_vw_ok else "Pause Bar (No Resumption)")
 
     p4 = _build_pillar_result(4, "Entry Timing Precision", "Entry Timing", [
-        {"id": "S4.1", "name": "VWAP Disparity (BIAS) Cap", "pass": bool(s4_1), "detail": f"{vw_disp_atr:.1f}x 5mATR ({vw_disp_pct:.2f}%)"},
+        {"id": "S4.1", "name": "VWAP Disparity / Exhaustion", "pass": bool(s4_1), "detail": f"{vw_disp_atr:.1f}x 5mATR ({vw_disp_pct:.2f}%){' · ATR Exhausted' if atr_exhausted else ''}"},
         {"id": "S4.2", "name": "Coil / Non-Exhausted Entry", "pass": bool(s4_2), "detail": f"ATR {atr_used_pct:.0f}% · ORB/ATR {orb_atr_r:.2f}x"},
         {"id": "S4.3", "name": "Close/Retest Confirmation", "pass": bool(s4_3), "detail": f"{strategy.upper()} Confirmed"},
         {"id": "S4.4", "name": "Tight Risk Envelope", "pass": bool(s4_4), "detail": f"SL Risk {risk_pct:.2f}%"},
-        {"id": "S4.5", "name": "VWAP Resumption Confirm", "pass": bool(s4_5), "detail": "Right-Side VWAP" if s4_5 else "Against VWAP"},
+        {"id": "S4.5", "name": "VWAP Resumption Confirm", "pass": bool(s4_5), "detail": s4_5_det},
     ], min_score=min_pillar_score)
 
     # ==========================================================================
@@ -1978,9 +1983,11 @@ def evaluate_9pillar_scorecard(
             s5_2 = bool(opt_quote.get("liquid_ok", sp_p <= DEFAULT_MAX_OPT_SPREAD_PCT))
             s5_2_det = f"Spr {sp_p:.2f}% · OI {int(opt_quote.get('opt_oi') or 0):,}"
         else:
-            # Historical/Replay snapshot: verify real active F&O turnover (>= Rs. 5 Cr) as liquidity proxy
-            s5_2 = (turnover_cr >= 5.0) or (rvol >= min_rvol * 1.25)
-            s5_2_det = f"Replay Proxy ₹{turnover_cr:.1f}Cr"
+            # Historical/Replay snapshot: require genuine institutional F&O cash turnover (>= Rs. 35 Cr)
+            # instead of granting an automatic RVOL bypass to illiquid mid-caps (e.g. VMM at Rs. 16 Cr)!
+            min_fno_turn = 35.0 if mode == "STOCK_FNO" else 10.0
+            s5_2 = (turnover_cr >= min_fno_turn)
+            s5_2_det = f"Replay Proxy ₹{turnover_cr:.1f}Cr" if s5_2 else f"Low F&O Flow ₹{turnover_cr:.1f}Cr (<₹{min_fno_turn:.0f}Cr)"
         # S5.3 IV-Crush / Vertical Debit Spread Readiness
         elevated_iv = (daily_atr_pct >= 3.6) or (gap_atr >= 0.55)
         s5_3 = (not elevated_iv) or bool(strike_info.get("use_debit_spread"))
@@ -2036,7 +2043,7 @@ def evaluate_9pillar_scorecard(
     top_secs = (regime_ctx or {}).get("top_sectors") or []
     bot_secs = (regime_ctx or {}).get("bottom_sectors") or []
 
-    # S6.1 3-State Market Regime Alignment
+    # S6.1 3-State Market Regime Alignment (consistent across all stocks: SELECTIVE/CHOP fails S6.1; S6.3 rewards RRS!)
     if reg_bias == "BULLISH TREND":
         s6_1 = (side == "LONG")
     elif reg_bias == "BEARISH TREND":
@@ -2044,7 +2051,7 @@ def evaluate_9pillar_scorecard(
     elif reg_bias == "SECTOR ROTATION":
         s6_1 = True
     else:
-        s6_1 = (rrs >= 0.75)  # In CHOP, only extreme decouplers pass
+        s6_1 = False
     # S6.2 Sector Pack-Move (Top-3 leading for LONG / Bottom-3 lagging for SHORT, or sector peers >= 55% aligned)
     s_info = sec_stats.get(sector)
     if s_info and s_info.get("count", 0) >= 2:
@@ -2084,10 +2091,11 @@ def evaluate_9pillar_scorecard(
     # S7.1 3-Stage Hybrid Exit Ladder Ready (T1 + T2 >= 2.0R defined)
     rr_t2 = (abs(target_2 - ref_px) / max(risk_dist, EPS)) if (target_2 > 0.0 and risk_dist > 0.0) else 2.2
     s7_1 = (target_1 > 0.0) and (rr_t2 >= 2.0)
-    # S7.2 Spot-Structure SL + Anti-Wick Buffer
-    s7_2 = (spot_sl > 0.0) and (risk_dist >= 0.15 * atr14 or risk_pct >= 0.35) and (risk_pct <= max_r_pct)
-    # S7.3 Chandelier ATR Trailing Stop Valid
-    s7_3 = (chandelier_sl > 0.0) and (((cur_c >= chandelier_sl) if side == "LONG" else (cur_c <= chandelier_sl)) or state == "PENDING")
+    # S7.2 Spot-Structure SL + Anti-Wick Buffer (and LTP must NOT have already breached Init SL!)
+    sl_breached_pending = (state == "PENDING") and (spot_sl > 0.0) and ((cur_c <= spot_sl) if side == "LONG" else (cur_c >= spot_sl))
+    s7_2 = (spot_sl > 0.0) and (risk_dist >= 0.15 * atr14 or risk_pct >= 0.35) and (risk_pct <= max_r_pct) and (not sl_breached_pending)
+    # S7.3 Chandelier ATR Trailing Stop / SL Integrity (NEVER pass when LTP already broke below/above SL!)
+    s7_3 = (chandelier_sl > 0.0) and (not sl_breached_pending) and (((cur_c >= chandelier_sl) if side == "LONG" else (cur_c <= chandelier_sl)) or state == "PENDING")
     # S7.4 Anti-Premature-Breakeven Honored
     s7_4 = not premature_be_flag
     # S7.5 Healthy MAE / MFE Profile (entered: mae_r <= 0.85R; pending: low wick Noise20 <= 0.72)
@@ -2100,8 +2108,8 @@ def evaluate_9pillar_scorecard(
 
     p7 = _build_pillar_result(7, "SL & Profit-Lock Asymmetry", "SL/Exits", [
         {"id": "S7.1", "name": "3-Stage Exit Ladder (≥2R)", "pass": bool(s7_1), "detail": f"T1/T2 ({rr_t2:.1f}R)"},
-        {"id": "S7.2", "name": "Spot-Struct SL + Buffer", "pass": bool(s7_2), "detail": f"{sl_basis or 'ATR+Buf'} ({risk_pct:.2f}%)"},
-        {"id": "S7.3", "name": "Chandelier ATR Trail", "pass": bool(s7_3), "detail": f"Trail {chandelier_sl:.2f}" if chandelier_sl > 0 else "Armed"},
+        {"id": "S7.2", "name": "Spot-Struct SL + Buffer", "pass": bool(s7_2), "detail": f"LTP Breached SL ({cur_c:.2f} vs {spot_sl:.2f})" if sl_breached_pending else f"{sl_basis or 'ATR+Buf'} ({risk_pct:.2f}%)"},
+        {"id": "S7.3", "name": "Chandelier / SL Integrity", "pass": bool(s7_3), "detail": "Invalidated vs SL" if sl_breached_pending else (f"Trail {chandelier_sl:.2f}" if state != "PENDING" else "Armed Post-Entry")},
         {"id": "S7.4", "name": "Anti-Premature BE Guard", "pass": bool(s7_4), "detail": sl_stage},
         {"id": "S7.5", "name": "MAE / MFE Health", "pass": bool(s7_5), "detail": s7_5_det},
     ], min_score=min_pillar_score)
@@ -3267,11 +3275,38 @@ def evaluate_symbol_session(
         else ("BUY CE" if side == "LONG" else "BUY PE")
     )
 
+    # Clear, honest pending-setup diagnostics so UI never prints confusing "Buy-Close @ 3053" when LTP is 3055 or below SL!
+    day_rng_final = max(float(xb["h"]) for xb in day_5m) - min(float(xb["l"]) for xb in day_5m)
+    atr_used_final = round((day_rng_final / max(daily_atr14, EPS)) * 100.0, 1) if daily_atr14 > 0.0 else 0.0
+    sl_breached_pending = (state == "PENDING") and (active_sl > 0.0) and ((ltp <= active_sl) if side == "LONG" else (ltp >= active_sl))
+    avwap_last = float(avwap_by_min.get(int(day_5m[-1]["min_close"])) or 0.0)
+    pending_gate_note = ""
+    if state == "PENDING":
+        past_trig = (ltp >= entry_trigger) if side == "LONG" else (ltp <= entry_trigger)
+        if sl_breached_pending:
+            pending_gate_note = f"LTP breached Init SL ({active_sl:.2f})"
+        elif atr_used_final > 105.0:
+            pending_gate_note = f"Blocked: ATR {atr_used_final:.0f}% Exhausted"
+        elif is_extended_open:
+            pending_gate_note = "Extended Drive · Wait VWAP Pullback"
+        elif past_trig:
+            gates = []
+            if (side == "LONG" and ltp < prev_close) or (side == "SHORT" and ltp > prev_close):
+                gates.append("PrevClose")
+            if avwap_last > 0.0 and ((side == "LONG" and ltp < avwap_last) or (side == "SHORT" and ltp > avwap_last)):
+                gates.append("AVWAP")
+            if (side == "LONG" and ltp <= vwap_now) or (side == "SHORT" and ltp >= vwap_now):
+                gates.append("VWAP")
+            pending_gate_note = f"Wait 5m Close ({'/'.join(gates) if gates else 'Confirm'})"
+
     return {
         "symbol": symbol,
         "sector": sector,
         "session": target_sess,
         "qualified": True,
+        "atr_used_pct": atr_used_final,
+        "sl_breached_pending": sl_breached_pending,
+        "pending_gate_note": pending_gate_note,
         "strategy": strat,
         "mode": mode,
         "side": side,
@@ -3721,11 +3756,17 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
                 f"<div style='font-size:9.8px;color:#bae6fd;margin-top:4px;line-height:1.25;'>{pb} · {html_lib.escape(note)}</div>"
             )
         if st == "PENDING":
+            if r.get("sl_breached_pending"):
+                return (
+                    f"<span class='s7-badge' style='{badge_base}background-color:#450a0a;color:#fca5a5;border:1px solid #dc2626;'>⚠ SL BREACHED</span>"
+                    f"<div style='font-size:9.5px;color:#fca5a5;margin-top:4px;line-height:1.25;'>{html_lib.escape(r.get('pending_gate_note') or 'Invalidated vs Init SL')}</div>"
+                )
             ord_t = "Buy-Close" if r["side"] == "LONG" else "Sell-Close"
-            sub = "Extended Drive · Wait VWAP Flag" if r.get("is_extended_open") else f"{ord_t} @ <b>{r['entry_trigger']:.2f}</b>"
+            sub_note = r.get("pending_gate_note") or f"{ord_t} @ <b>{r['entry_trigger']:.2f}</b>"
+            sub_html = sub_note if "<b>" in sub_note else html_lib.escape(sub_note)
             return (
                 f"<span class='s7-badge' style='{badge_base}background-color:#1e3a8a;color:#bfdbfe;border:1px solid #3b82f6;'>⏳ {pb}</span>"
-                f"<div style='font-size:9.8px;color:#93c5fd;margin-top:4px;line-height:1.25;'>{sub}</div>"
+                f"<div style='font-size:9.6px;color:#93c5fd;margin-top:4px;line-height:1.25;'>{sub_html}</div>"
             )
         if st in ("TIME_VWAP_EXIT", "STALL_EXIT_10AM"):
             lbl = "⏱ 10AM STALL EXIT" if st == "STALL_EXIT_10AM" else "⏱ THETA/VWAP EXIT"
@@ -3880,8 +3921,8 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             dte_tag = f" · {dte_val}d DTE" if dte_val is not None else ""
             roll_tag = " [ROLLED]" if si.get("rolled_next_month") else ""
             spread_hint = ""
-            if si.get("debit_spread_contract"):
-                spread_hint = f"<div style='font-size:9.1px;color:#c084fc;margin-top:2px;line-height:1.25;'>{html_lib.escape(si['debit_spread_contract'])}</div>"
+            if si.get("use_debit_spread") and si.get("debit_spread_contract"):
+                spread_hint = f"<div style='font-size:9px;color:#c084fc;margin-top:2px;line-height:1.25;'>High-IV {html_lib.escape(si['debit_spread_contract'])}</div>"
 
             oq = r.get("opt_quote")
             oq_line = ""
@@ -3891,46 +3932,70 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
                 fb_txt = f" · <b>{html_lib.escape(oq['fallback_vehicle'])}</b>" if oq.get("fallback_vehicle") else ""
                 oq_line = f"<div style='font-size:9.3px;color:{sp_col};margin-top:2px;line-height:1.25;'>Opt ₹{oq['opt_ltp']:.2f} · Spr {oq['opt_spread_pct']:.2f}% · OI {oq['opt_oi']:,}{fb_txt}</div>"
             elif si.get("contract"):
-                oq_line = "<div style='font-size:9px;color:#94a3b8;margin-top:2px;font-style:italic;'>Replay / Offline · Turnover Proxy</div>"
+                oq_line = "<div style='font-size:8.9px;color:#94a3b8;margin-top:2px;font-style:italic;'>Replay / Offline · Turnover Proxy</div>"
 
             stk_html = (
                 f"<div class='s7-strong' style='font-weight:700;color:#f8fafc;line-height:1.25;word-wrap:break-word;overflow-wrap:break-word;'>{html_lib.escape(stk_name)}</div>"
-                f"<div style='font-size:9.2px;color:#cbd5e1;font-weight:600;margin-top:1px;line-height:1.25;'>{html_lib.escape((mon_tag + dte_tag + roll_tag).lstrip(' ·'))}</div>"
+                f"<div style='font-size:9.1px;color:#cbd5e1;font-weight:600;margin-top:1px;line-height:1.25;'>{html_lib.escape((mon_tag + dte_tag + roll_tag).lstrip(' ·'))}</div>"
                 f"{oq_line}{spread_hint}"
-                f"<div style='font-size:9.4px;color:#cbd5e1;margin-top:2px;line-height:1.25;'>{html_lib.escape(r['qty_label'])}</div>"
+                f"<div style='font-size:9.2px;color:#cbd5e1;margin-top:2px;line-height:1.25;'>{html_lib.escape(r['qty_label'])}</div>"
             )
-            chand_line = f"<div style='font-size:9.2px;color:#cbd5e1;margin-top:2px;white-space:nowrap;'>Chand: <b>{r.get('chandelier_sl', 0):.2f}</b></div>" if r.get("chandelier_sl", 0) > 0 else ""
+            is_pending = (r["status"] == "PENDING")
+            sl_basis_short = (
+                str(r.get("sl_basis") or "")
+                .replace("30% Daily ATR", "30% ATR")
+                .replace("20% Daily ATR", "20% ATR")
+                .replace("10% Daily ATR", "10% ATR")
+                .replace("Struct/VWAP", "VWAP/Struct")
+            )
+            chand_line = (
+                f"<div style='font-size:9.1px;color:#cbd5e1;margin-top:2px;white-space:nowrap;'>Chand: <b>{r.get('chandelier_sl', 0):.2f}</b></div>"
+                if (not is_pending and r.get("chandelier_sl", 0) > 0)
+                else "<div style='font-size:8.9px;color:#94a3b8;margin-top:2px;'>Trail: Post-Entry</div>"
+            )
+            if is_pending:
+                dist_trig_pct = ((r["entry_px"] - r["ltp"]) / max(r["ltp"], EPS)) * 100.0 * (1 if r["side"] == "LONG" else -1)
+                excr_html = (
+                    f"<div style='font-size:9.4px;font-weight:700;color:{'#34d399' if r['day_chg_pct'] >= 0 else '#f87171'};margin-top:2px;white-space:nowrap;'>Day {r['day_chg_pct']:+.2f}%</div>"
+                    f"<div style='font-size:8.8px;color:#94a3b8;margin-top:1px;white-space:nowrap;'>{'Crossed Trig' if dist_trig_pct <= 0 else f'To Trig {dist_trig_pct:+.2f}%'}</div>"
+                )
+                ent_lbl = "Trig"
+            else:
+                excr_html = (
+                    f"<div style='font-size:9.5px;font-weight:700;color:{mv_c};margin-top:2px;white-space:nowrap;'>{r['move_r']:+.2f}R ({r['day_chg_pct']:+.2f}%)</div>"
+                    f"<div style='font-size:8.8px;color:#94a3b8;margin-top:1px;white-space:nowrap;'>MAE -{r.get('mae_r', 0):.1f}R · MFE +{r.get('mfe_r', 0):.1f}R</div>"
+                )
+                ent_lbl = "Ent"
 
             tr_list.append(
-                f"<tr bgcolor='{row_bg}' style='background-color:{row_bg};border-bottom:1px solid #1e293b;'>"
+                f"<tr bgcolor='{row_bg}' style='background-color:{row_bg};border-bottom:1px solid #1e293b;page-break-inside:avoid;break-inside:avoid;'>"
                 f"<td style='padding:8px 6px;vertical-align:top;word-wrap:break-word;overflow-wrap:break-word;'>"
                 f"<div style='line-height:1.3;'>"
                 f"<span class='s7-gold' style='font-weight:700;color:#fbbf24;font-size:12px;'>{html_lib.escape(r['symbol'])}</span>&nbsp;"
-                f"<span class='s7-sec' style='display:inline-block;padding:1px 4px;border-radius:3px;background-color:#1e293b;color:#cbd5e1;font-size:8.8px;font-weight:600;border:1px solid #334155;'>{sec_lbl}</span>"
+                f"<span class='s7-sec' style='display:inline-block;padding:1px 4px;border-radius:3px;background-color:#1e293b;color:#cbd5e1;font-size:8.6px;font-weight:600;border:1px solid #334155;'>{sec_lbl}</span>"
                 f"</div>"
-                f"<div style='font-size:9.4px;color:#cbd5e1;margin-top:2px;'>ORB {r['orb_low']:.2f}–{r['orb_high']:.2f}</div>"
-                f"<div style='font-size:9px;color:#7dd3fc;margin-top:1px;line-height:1.25;'>{html_lib.escape(tag_line)}</div></td>"
+                f"<div style='font-size:9.3px;color:#cbd5e1;margin-top:2px;'>ORB {r['orb_low']:.2f}–{r['orb_high']:.2f}</div>"
+                f"<div style='font-size:8.9px;color:#7dd3fc;margin-top:1px;line-height:1.25;'>{html_lib.escape(tag_line)}</div></td>"
                 f"<td style='padding:8px 5px;vertical-align:top;text-align:center;'>"
                 f"<div style='font-weight:700;color:{rv_col};font-size:12px;white-space:nowrap;'>{r['rvol']:.1f}x</div>"
-                f"<div style='font-size:9px;color:#94a3b8;white-space:nowrap;'>O:{open_rv:.1f} · S:{cum_rv:.1f}</div>"
-                f"<div style='font-size:9.8px;color:{dir_c};font-weight:700;margin-top:3px;white-space:nowrap;'>{html_lib.escape(r['action_label'])}</div></td>"
+                f"<div style='font-size:8.9px;color:#94a3b8;white-space:nowrap;'>O:{open_rv:.1f} · S:{cum_rv:.1f}</div>"
+                f"<div style='font-size:9.6px;color:{dir_c};font-weight:700;margin-top:3px;white-space:nowrap;'>{html_lib.escape(r['action_label'])}</div></td>"
                 f"<td style='padding:8px 5px;vertical-align:top;text-align:center;'>{_time_cell(r)}</td>"
                 f"<td style='padding:8px 6px;vertical-align:top;overflow:hidden;word-wrap:break-word;overflow-wrap:break-word;'>{_badge(r)}</td>"
                 f"<td style='padding:8px 6px;vertical-align:top;overflow:hidden;word-wrap:break-word;overflow-wrap:break-word;'>{stk_html}</td>"
-                f"<td style='padding:8px 6px;vertical-align:top;text-align:right;'>"
-                f"<div style='font-size:9.4px;color:#cbd5e1;white-space:nowrap;'>Ent <b class='s7-strong' style='color:#f8fafc;font-size:11px;'>{r['entry_px']:.2f}</b></div>"
-                f"<div style='font-size:9.4px;color:#cbd5e1;margin-top:2px;white-space:nowrap;'>LTP <b class='s7-strong' style='color:#f8fafc;font-size:11px;'>{r['ltp']:.2f}</b></div>"
-                f"<div style='font-size:9.6px;font-weight:700;color:{mv_c};margin-top:2px;white-space:nowrap;'>{r['move_r']:+.2f}R ({r['day_chg_pct']:+.2f}%)</div>"
-                f"<div style='font-size:8.9px;color:#94a3b8;margin-top:1px;white-space:nowrap;'>MAE -{r.get('mae_r', 0):.1f}R · MFE +{r.get('mfe_r', 0):.1f}R</div></td>"
-                f"<td style='padding:8px 5px;vertical-align:top;text-align:right;'>"
-                f"<div style='font-weight:700;color:{sl_c};font-size:11px;white-space:nowrap;'>{r['spot_sl']:.2f}</div>"
-                f"<div style='font-size:9.4px;color:#cbd5e1;margin-top:2px;white-space:nowrap;'>{html_lib.escape(r['sl_stage'])}</div>"
-                f"<div style='font-size:9px;color:#94a3b8;margin-top:1px;white-space:nowrap;'>{r['risk_pct']:.2f}% ({html_lib.escape(r['sl_basis'])})</div></td>"
-                f"<td style='padding:8px 5px;vertical-align:top;text-align:right;'>"
-                f"<div style='font-weight:700;color:#34d399;font-size:11px;white-space:nowrap;'>T1 {r['target_1']:.2f}</div>"
-                f"<div style='font-weight:700;color:#38bdf8;font-size:10.2px;margin-top:1px;white-space:nowrap;'>T2 {r.get('target_2', 0):.2f}</div>"
+                f"<td style='padding:8px 6px;vertical-align:top;text-align:right;overflow:hidden;'>"
+                f"<div style='font-size:9.3px;color:#cbd5e1;white-space:nowrap;'>{ent_lbl} <b class='s7-strong' style='color:#f8fafc;font-size:10.8px;'>{r['entry_px']:.2f}</b></div>"
+                f"<div style='font-size:9.3px;color:#cbd5e1;margin-top:2px;white-space:nowrap;'>LTP <b class='s7-strong' style='color:#f8fafc;font-size:10.8px;'>{r['ltp']:.2f}</b></div>"
+                f"{excr_html}</td>"
+                f"<td style='padding:8px 5px;vertical-align:top;text-align:right;overflow:hidden;word-wrap:break-word;overflow-wrap:break-word;'>"
+                f"<div style='font-weight:700;color:{'#f87171' if r.get('sl_breached_pending') else sl_c};font-size:10.8px;white-space:nowrap;'>{r['spot_sl']:.2f}</div>"
+                f"<div style='font-size:9.2px;color:#cbd5e1;margin-top:2px;white-space:nowrap;'>{'BREACHED' if r.get('sl_breached_pending') else html_lib.escape(r['sl_stage'])}</div>"
+                f"<div style='font-size:8.8px;color:#94a3b8;margin-top:1px;line-height:1.25;'>{r['risk_pct']:.2f}% ({html_lib.escape(sl_basis_short)})</div></td>"
+                f"<td style='padding:8px 5px;vertical-align:top;text-align:right;overflow:hidden;word-wrap:break-word;overflow-wrap:break-word;'>"
+                f"<div style='font-weight:700;color:#34d399;font-size:10.8px;white-space:nowrap;'>T1 {r['target_1']:.2f}</div>"
+                f"<div style='font-weight:700;color:#38bdf8;font-size:10px;margin-top:1px;white-space:nowrap;'>T2 {r.get('target_2', 0):.2f}</div>"
                 f"{chand_line}"
-                f"<div style='font-size:8.9px;color:#94a3b8;margin-top:1px;white-space:nowrap;'>50%/30%/20%</div></td>"
+                f"<div style='font-size:8.8px;color:#94a3b8;margin-top:1px;white-space:nowrap;'>50%/30%/20%</div></td>"
                 f"<td style='padding:8px 6px;vertical-align:top;'>{_nine_pillar_cell(r)}</td>"
                 f"</tr>"
             )
@@ -3944,16 +4009,16 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             f"<div style='overflow-x:auto;border:1px solid {highlight_border};border-radius:8px;'>"
             f"<table width='100%' cellpadding='0' cellspacing='0' border='0' bgcolor='#0b111b' class='s7-tbl' "
             f"style='width:100%;table-layout:fixed;border-collapse:collapse;font-size:10.5px;background-color:#0b111b;color:#e2e8f0;'>"
-            f"<thead><tr bgcolor='#111827' style='background-color:#111827;color:#cbd5e1;font-size:9.3px;text-transform:uppercase;border-bottom:1px solid #334155;'>"
-            f"<th style='width:11.5%;padding:8px 6px;text-align:left;'>Symbol / Sector</th>"
-            f"<th style='width:6.2%;padding:8px 5px;text-align:center;'>RVOL / Dir</th>"
-            f"<th style='width:7.0%;padding:8px 5px;text-align:center;'>Qual / Entry</th>"
-            f"<th style='width:12.5%;padding:8px 6px;text-align:left;'>Playbook / Status</th>"
-            f"<th style='width:14.3%;padding:8px 6px;text-align:left;'>ITM-1 Strike &amp; Qty</th>"
-            f"<th style='width:8.5%;padding:8px 6px;text-align:right;'>Entry / LTP</th>"
-            f"<th style='width:7.0%;padding:8px 5px;text-align:right;'>Anti-Wick SL</th>"
-            f"<th style='width:7.0%;padding:8px 5px;text-align:right;'>3-Stage Exit</th>"
-            f"<th style='width:26.0%;padding:8px 6px;text-align:left;'>9-Pillar × 5-Solution Scorecard (0–45)</th>"
+            f"<thead><tr bgcolor='#111827' style='background-color:#111827;color:#cbd5e1;font-size:9.2px;text-transform:uppercase;border-bottom:1px solid #334155;'>"
+            f"<th style='width:11.3%;padding:8px 6px;text-align:left;'>Symbol / Sector</th>"
+            f"<th style='width:6.0%;padding:8px 5px;text-align:center;'>RVOL / Dir</th>"
+            f"<th style='width:6.8%;padding:8px 5px;text-align:center;'>Qual / Entry</th>"
+            f"<th style='width:12.2%;padding:8px 6px;text-align:left;'>Playbook / Status</th>"
+            f"<th style='width:13.5%;padding:8px 6px;text-align:left;'>ITM-1 Strike &amp; Qty</th>"
+            f"<th style='width:8.8%;padding:8px 6px;text-align:right;'>Trig / LTP</th>"
+            f"<th style='width:7.6%;padding:8px 5px;text-align:right;'>Anti-Wick SL</th>"
+            f"<th style='width:7.6%;padding:8px 5px;text-align:right;'>3-Stage Exit</th>"
+            f"<th style='width:26.2%;padding:8px 6px;text-align:left;'>9-Pillar × 5-Solution Scorecard (0–45)</th>"
             f"</tr></thead><tbody>{''.join(tr_list)}</tbody></table></div></div>"
         )
 
@@ -4021,6 +4086,11 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
         else ""
     )
 
+    tier1_empty = (
+        "0 active or in-trend trades at this snapshot — setups are waiting for breakout or VWAP pullback confirmation."
+        if (act_cnt + trd_cnt) == 0
+        else "All active & in-trend positions qualified as ★ Elite 9/9 above."
+    )
     tiers_html = (
         _render_tier(
             f"★ ELITE TIER 0 — GOOD ACROSS ALL 9 PILLARS (9/9 · EVERY PILLAR ≥ {min_pillar_score}/5)",
@@ -4032,7 +4102,7 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
         + _render_tier(
             "TIER 1 — OTHER ACTIVE & IN-TREND POSITIONS (PARTIAL PILLARS < 9/9)",
             "Open setups with 1+ weak pillar (≤3/5) · Inspect broken solutions before allocating size",
-            tier_live, "#34d399", "All active & in-trend positions qualified as ★ Elite 9/9 above (or none active)."
+            tier_live, "#34d399", tier1_empty
         )
         + _render_tier(
             "TIER 2 — FORMING WATCHLIST & PENDING TRIGGERS",
@@ -4055,6 +4125,8 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
 <style>
   @media print {{
     body {{ background:#ffffff !important; color:#0f172a !important; padding:6px !important; }}
+    .s7-tbl thead {{ display:table-header-group !important; }}
+    .s7-tbl tr {{ break-inside:avoid !important; page-break-inside:avoid !important; }}
     .s7-card, .s7-subcard, .s7-tbl, .s7-tbl tr, .s7-tbl thead tr {{ background:#ffffff !important; color:#0f172a !important; border-color:#cbd5e1 !important; }}
     .s7-tbl th {{ background:#f1f5f9 !important; color:#0f172a !important; border-bottom:2px solid #94a3b8 !important; }}
     .s7-tbl td {{ color:#1e293b !important; border-bottom:1px solid #e2e8f0 !important; }}
