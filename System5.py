@@ -112,6 +112,9 @@ DEFAULT_ORB_MIN = 15              # 15m ORB eliminates NSE 09:15-09:20 pre-open 
 DEFAULT_MIN_RVOL = 2.0            # >= 2.0x 14-day average volume ("Stocks in Play")
 DEFAULT_MIN_ATR_PCT = 1.20        # >= 1.2% daily ATR(14)
 DEFAULT_TOP_N = 10                # Top N institutional candidates
+DEFAULT_TOP_LIST_N = 5            # Top N per sorted list (List 1: Pillars /10, List 2: Score /50)
+DEFAULT_INDEX_STRIKE_WINDOW = 5   # Strictly max 5 strikes up & 5 strikes down from Index spot
+DEFAULT_EXPIRY_CHOICE = "current" # User-selectable expiry: current, next, next2, 0/1/2.., monthly, YYYY-MM-DD
 DEFAULT_MAX_REENTRIES = 1         # Max 1 causal re-entry before cutoff
 DEFAULT_TIME_STOP_MIN = 45        # P2.1: Hard time stop (45 min without +0.65R expansion)
 DEFAULT_MAX_NOISE_20 = 0.74       # Korea Quant 20-day Noise Ratio ceiling
@@ -122,14 +125,16 @@ DEFAULT_WORKERS = 12
 
 # Volatility-honest structural SL bounds (auto-scales lots so exact rupee risk stays strictly 1%!)
 SL_PROFILES = {
-    "CASH_EQUITY":   {"atr_frac": 0.15, "min_pct": 0.0035, "max_pct": 0.0125, "default_exit": "eod"},
-    "STOCK_FNO":     {"atr_frac": 0.30, "min_pct": 0.0055, "max_pct": 0.0140, "default_exit": "options"},
-    "INDEX_OPTIONS": {"atr_frac": 0.25, "min_pct": 0.0025, "max_pct": 0.0075, "default_exit": "options"},
+    "CASH_EQUITY":         {"atr_frac": 0.15, "min_pct": 0.0035, "max_pct": 0.0125, "default_exit": "eod"},
+    "STOCK_FNO":           {"atr_frac": 0.30, "min_pct": 0.0055, "max_pct": 0.0140, "default_exit": "options"},
+    "INDEX_OPTIONS":       {"atr_frac": 0.25, "min_pct": 0.0025, "max_pct": 0.0075, "default_exit": "options"},
+    "INDEX_OPTION_STRIKE": {"atr_frac": 0.30, "min_pct": 0.0500, "max_pct": 0.2000, "default_exit": "options"},
 }
 CLASSIC_SL_PROFILES = {
-    "CASH_EQUITY":   {"atr_frac": 0.10, "min_pct": 0.0030, "max_pct": 0.0120, "default_exit": "eod"},
-    "STOCK_FNO":     {"atr_frac": 0.20, "min_pct": 0.0040, "max_pct": 0.0125, "default_exit": "options"},
-    "INDEX_OPTIONS": {"atr_frac": 0.20, "min_pct": 0.0020, "max_pct": 0.0065, "default_exit": "options"},
+    "CASH_EQUITY":         {"atr_frac": 0.10, "min_pct": 0.0030, "max_pct": 0.0120, "default_exit": "eod"},
+    "STOCK_FNO":           {"atr_frac": 0.20, "min_pct": 0.0040, "max_pct": 0.0125, "default_exit": "options"},
+    "INDEX_OPTIONS":       {"atr_frac": 0.20, "min_pct": 0.0020, "max_pct": 0.0065, "default_exit": "options"},
+    "INDEX_OPTION_STRIKE": {"atr_frac": 0.25, "min_pct": 0.0500, "max_pct": 0.1800, "default_exit": "options"},
 }
 
 FNO_INDEX_NAMES = {
@@ -777,6 +782,15 @@ def load_nse_universe(ref_date=None):
                 diffs = sorted(round(strikes[i + 1] - strikes[i], 2) for i in range(len(strikes) - 1) if strikes[i + 1] > strikes[i])
                 step = diffs[len(diffs) // 2] if diffs else 0.0
 
+            expiry_map = {
+                e_str: {
+                    "strikes": sorted(fm["expiries"][e_str]["strikes"]),
+                    "ce_keys": dict(fm["expiries"][e_str]["ce_keys"]),
+                    "pe_keys": dict(fm["expiries"][e_str]["pe_keys"]),
+                }
+                for e_str in exp_list
+            }
+
             sec = get_stock_sector(usym)
             if usym in FNO_INDEX_NAMES:
                 indices.append({
@@ -795,6 +809,8 @@ def load_nse_universe(ref_date=None):
                     "next_strikes": next_strikes,
                     "next_ce_keys": eb_next["ce_keys"] if eb_next else {},
                     "next_pe_keys": eb_next["pe_keys"] if eb_next else {},
+                    "all_expiries": exp_list,
+                    "expiry_map": expiry_map,
                 })
             elif usym in eq_by_sym:
                 eq = eq_by_sym[usym]
@@ -815,6 +831,8 @@ def load_nse_universe(ref_date=None):
                     "next_strikes": next_strikes,
                     "next_ce_keys": eb_next["ce_keys"] if eb_next else {},
                     "next_pe_keys": eb_next["pe_keys"] if eb_next else {},
+                    "all_expiries": exp_list,
+                    "expiry_map": expiry_map,
                 })
 
         _UNIVERSE_CACHE = {"stocks": stocks, "indices": indices}
@@ -892,6 +910,86 @@ def _calc_dte_days(expiry_str: str, ref_sess: str = "") -> int:
         return 15
 
 
+def resolve_expiry_for_target(target, expiry_choice: str = DEFAULT_EXPIRY_CHOICE, ref_sess: str = ""):
+    """
+    Resolve a user-selected expiry from an index/stock target's available Upstox expiries.
+    Supported expiry_choice values:
+      - 'current' / 'near' / '0'   : nearest upcoming expiry (index 0)
+      - 'next' / '1'               : next expiry after current (index 1)
+      - 'next2' / '2', 'next3' / '3', ... : N-th upcoming expiry (0-indexed)
+      - 'monthly'                  : last expiry of the nearest active expiry month
+      - 'YYYY-MM-DD'               : exact date match, or nearest available expiry >= date
+    """
+    if not isinstance(target, dict):
+        return None
+    exp_map = dict(target.get("expiry_map") or {})
+    all_exps = list(target.get("all_expiries") or [])
+
+    # Backward-compatible fallback if target dict only has expiry / next_expiry
+    if not exp_map:
+        if target.get("expiry"):
+            exp_map[str(target["expiry"])] = {
+                "strikes": list(target.get("strikes") or []),
+                "ce_keys": dict(target.get("ce_keys") or {}),
+                "pe_keys": dict(target.get("pe_keys") or {}),
+            }
+        if target.get("next_expiry"):
+            exp_map[str(target["next_expiry"])] = {
+                "strikes": list(target.get("next_strikes") or []),
+                "ce_keys": dict(target.get("next_ce_keys") or {}),
+                "pe_keys": dict(target.get("next_pe_keys") or {}),
+            }
+    if not all_exps:
+        all_exps = sorted(exp_map.keys())
+    if not all_exps:
+        return None
+
+    choice = str(expiry_choice or DEFAULT_EXPIRY_CHOICE).strip().lower()
+    chosen_idx = 0
+    if choice in ("", "current", "near", "0"):
+        chosen_idx = 0
+    elif choice in ("next", "1"):
+        chosen_idx = min(1, len(all_exps) - 1)
+    elif choice == "monthly":
+        first_ym = all_exps[0][:7]
+        same_month_idxs = [i for i, e in enumerate(all_exps) if e[:7] == first_ym]
+        chosen_idx = same_month_idxs[-1] if same_month_idxs else 0
+    elif re.match(r"^\d{4}-\d{2}-\d{2}$", choice):
+        if choice in all_exps:
+            chosen_idx = all_exps.index(choice)
+        else:
+            ge_idxs = [i for i, e in enumerate(all_exps) if e >= choice]
+            chosen_idx = ge_idxs[0] if ge_idxs else (len(all_exps) - 1)
+    else:
+        m_num = re.match(r"^(?:next\+?|exp\+?)?(\d+)$", choice)
+        if m_num:
+            idx_req = int(m_num.group(1))
+            chosen_idx = max(0, min(idx_req, len(all_exps) - 1))
+        else:
+            chosen_idx = 0
+
+    chosen_exp = all_exps[chosen_idx]
+    slot = exp_map.get(chosen_exp) or {}
+    if chosen_idx == 0:
+        tag = "Current"
+    elif chosen_idx == 1:
+        tag = "Next"
+    else:
+        tag = f"Exp+{chosen_idx}"
+    if choice == "monthly":
+        tag = "Monthly"
+    return {
+        "expiry": chosen_exp,
+        "expiry_idx": chosen_idx,
+        "expiry_label": f"{chosen_exp} ({tag})",
+        "dte": _calc_dte_days(chosen_exp, ref_sess),
+        "strikes": list(slot.get("strikes") or []),
+        "ce_keys": dict(slot.get("ce_keys") or {}),
+        "pe_keys": dict(slot.get("pe_keys") or {}),
+        "all_expiries": all_exps,
+    }
+
+
 def select_atm_option_strike(
     target,
     side: str,
@@ -901,33 +999,49 @@ def select_atm_option_strike(
     target_1_px: float = 0.0,
     high_iv_mode: bool = False,
     dte_roll_days: int = DEFAULT_DTE_ROLL_DAYS,
+    expiry_choice: str = "",
 ):
     """
     P5 Institutional Option Strike Selector (0.60-0.70Δ Mild-ITM + DTE<=5 Roll + Vertical Debit Spread):
       - P5.1: Prefers ITM-1 (~0.64 Delta) to minimize Vega/Theta bleed without deep-ITM illiquidity.
       - P5.5: Auto-rolls stock options to Next-Month Expiry when DTE <= 5 days (if next_expiry exists).
       - P5.3: Builds companion Vertical Debit Spread (Buy ITM-1 / Sell OTM at T1) for elevated IV regimes.
+      - Honors explicit user-selected expiry_choice (current / next / next2 / monthly / YYYY-MM-DD) when provided.
     """
-    strikes = target.get("strikes") or []
-    if not strikes or spot_px <= 0.0:
+    if not isinstance(target, dict) or spot_px <= 0.0:
         return None
     opt_type = "CE" if side == "LONG" else "PE"
+    exp_choice_norm = str(expiry_choice or "").strip().lower()
+    explicit_non_default = exp_choice_norm not in ("", "current", "near", "0")
+
+    strikes = target.get("strikes") or []
     near_exp = str(target.get("expiry") or "")
-    dte_near = _calc_dte_days(near_exp, ref_sess)
-    rolled_next = False
     exp = near_exp
     key_map = (target.get("ce_keys") if opt_type == "CE" else target.get("pe_keys")) or {}
+    rolled_next = False
 
-    if (
-        str(target.get("kind") or "STOCK") == "STOCK"
-        and dte_near <= dte_roll_days
-        and target.get("next_expiry")
-        and target.get("next_strikes")
-    ):
-        exp = str(target["next_expiry"])
-        strikes = target["next_strikes"]
-        key_map = (target.get("next_ce_keys") if opt_type == "CE" else target.get("next_pe_keys")) or {}
-        rolled_next = True
+    if explicit_non_default:
+        resolved = resolve_expiry_for_target(target, expiry_choice=exp_choice_norm, ref_sess=ref_sess)
+        if resolved and resolved.get("strikes"):
+            exp = resolved["expiry"]
+            strikes = resolved["strikes"]
+            key_map = resolved["ce_keys"] if opt_type == "CE" else resolved["pe_keys"]
+            rolled_next = (resolved["expiry_idx"] > 0)
+    else:
+        dte_near = _calc_dte_days(near_exp, ref_sess)
+        if (
+            str(target.get("kind") or "STOCK") == "STOCK"
+            and dte_near <= dte_roll_days
+            and target.get("next_expiry")
+            and target.get("next_strikes")
+        ):
+            exp = str(target["next_expiry"])
+            strikes = target["next_strikes"]
+            key_map = (target.get("next_ce_keys") if opt_type == "CE" else target.get("next_pe_keys")) or {}
+            rolled_next = True
+
+    if not strikes:
+        return None
 
     dte_active = _calc_dte_days(exp, ref_sess)
     atm_idx = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot_px))
@@ -975,6 +1089,108 @@ def select_atm_option_strike(
         "debit_spread_contract": spread_contract,
         "use_debit_spread": bool(high_iv_mode and spread_contract),
     }
+
+
+def build_index_option_strike_targets(
+    index_target,
+    spot_px: float,
+    expiry_choice: str = DEFAULT_EXPIRY_CHOICE,
+    max_steps: int = DEFAULT_INDEX_STRIKE_WINDOW,
+    ref_sess: str = "",
+    underlying_atr_pct: float = 0.0,
+):
+    """
+    Build the exact ±N (strictly capped <= 5 up and <= 5 down) Index Option Strike targets
+    around the underlying index spot value for the user-selected expiry (current / next / next2 /
+    monthly / YYYY-MM-DD). Returns (strike_targets, expiry_info).
+    """
+    if not isinstance(index_target, dict) or spot_px <= 0.0:
+        return [], None
+    steps = max(1, min(DEFAULT_INDEX_STRIKE_WINDOW, int(max_steps or DEFAULT_INDEX_STRIKE_WINDOW)))
+    exp_info = resolve_expiry_for_target(index_target, expiry_choice=expiry_choice, ref_sess=ref_sess)
+    if not exp_info or not exp_info.get("strikes"):
+        return [], exp_info
+
+    strikes = exp_info["strikes"]
+    atm_idx = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot_px))
+    lo_idx = max(0, atm_idx - steps)
+    hi_idx = min(len(strikes) - 1, atm_idx + steps)
+
+    usym = str(index_target.get("symbol") or "NIFTY")
+    lot_sz = int(index_target.get("lot_size") or 0)
+    exp_s = exp_info["expiry"]
+    dte_val = int(exp_info["dte"])
+    atm_strike = strikes[atm_idx]
+    itm_deltas = {1: 0.62, 2: 0.72, 3: 0.80, 4: 0.86, 5: 0.90}
+    otm_deltas = {1: 0.40, 2: 0.30, 3: 0.22, 4: 0.16, 5: 0.11}
+
+    out = []
+    for idx in range(lo_idx, hi_idx + 1):
+        offset = idx - atm_idx  # Strictly in [-steps, +steps] (never > 5 or < -5!)
+        k = strikes[idx]
+        k_str = f"{int(k)}" if abs(k - round(k)) < 1e-6 else f"{k:.2f}"
+        for opt_type in ("CE", "PE"):
+            key_map = exp_info["ce_keys"] if opt_type == "CE" else exp_info["pe_keys"]
+            opt_key = str(key_map.get(k) or "")
+            if not opt_key:
+                continue
+            if offset == 0:
+                moneyness = "ATM"
+                est_delta = 0.50
+            elif (opt_type == "CE" and offset < 0) or (opt_type == "PE" and offset > 0):
+                dist = abs(offset)
+                moneyness = f"ITM-{dist}"
+                est_delta = itm_deltas.get(dist, 0.90)
+            else:
+                dist = abs(offset)
+                moneyness = f"OTM-{dist}"
+                est_delta = otm_deltas.get(dist, 0.10)
+
+            contract = f"{usym} {k_str} {opt_type} ({exp_s})"
+            preset_si = {
+                "contract": contract,
+                "strike": k,
+                "opt_type": opt_type,
+                "expiry": exp_s,
+                "expiry_label": exp_info["expiry_label"],
+                "dte": dte_val,
+                "rolled_next_month": exp_info["expiry_idx"] > 0,
+                "lot_size": lot_sz,
+                "moneyness": moneyness,
+                "est_delta": est_delta,
+                "opt_key": opt_key,
+                "strike_offset": offset,
+                "atm_strike": atm_strike,
+                "underlying_symbol": usym,
+                "underlying_spot": round(float(spot_px), 2),
+                "short_leg_strike": 0.0,
+                "debit_spread_contract": "",
+                "use_debit_spread": False,
+            }
+            out.append({
+                "symbol": f"{usym} {k_str} {opt_type}",
+                "contract": contract,
+                "kind": "INDEX_OPTION_STRIKE",
+                "sector": "INDEX",
+                "instrument_key": opt_key,
+                "underlying_symbol": usym,
+                "underlying_spot": round(float(spot_px), 2),
+                "underlying_atr_pct": float(underlying_atr_pct or 0.0),
+                "strike": k,
+                "opt_type": opt_type,
+                "strike_offset": offset,
+                "atm_strike": atm_strike,
+                "moneyness": moneyness,
+                "est_delta": est_delta,
+                "expiry": exp_s,
+                "expiry_label": exp_info["expiry_label"],
+                "all_expiries": exp_info["all_expiries"],
+                "dte": dte_val,
+                "lot_size": lot_sz,
+                "is_option_strike": True,
+                "preset_strike_info": preset_si,
+            })
+    return out, exp_info
 
 
 def fetch_live_option_quote(opt_key: str):
@@ -1760,6 +1976,9 @@ def evaluate_9pillar_scorecard(
     min_pillar_score: int = DEFAULT_MIN_PILLAR_SCORE,
     friction_pct: float = DEFAULT_FRICTION_PCT,
     day_1m_causal=None,
+    is_option_contract: bool = False,
+    opt_directional_side: str = "",
+    underlying_atr_pct: float = 0.0,
 ):
     """
     Evaluate ALL 10 Worldwide Institutional Pillars × 5 Concrete Solutions (= 50 checks).
@@ -1951,14 +2170,14 @@ def evaluate_9pillar_scorecard(
     vw_dist = abs(ref_px - cur_vwap)
     vw_disp_atr = vw_dist / max(a5, EPS)
     vw_disp_pct = (vw_dist / max(cur_vwap, EPS)) * 100.0
-    s4_1 = (vw_disp_atr <= 2.4) and (vw_disp_pct <= 1.85) and (not atr_exhausted)
+    s4_1 = (vw_disp_atr <= 2.4) and (is_option_contract or vw_disp_pct <= 1.85) and (not atr_exhausted)
     # S4.2 Tight Pre-Breakout Coil OR Confirmed VWAP Pullback (NEVER un-pulled-back WAIT VWAP FLAG or >105% ATR!)
     orb_atr_r = orb_range / max(atr14, EPS) if orb_range > 0.0 else 0.5
     s4_2 = (not atr_exhausted) and ((orb_atr_r <= 0.85) or ("PULLBACK" in playbook) or ("TRAP" in playbook))
     # S4.3 Confirmed Close Breakout / Retest (not blind intrabar poke)
     s4_3 = (strategy != "classic") or (pos_range >= 0.60)
-    # S4.4 Tight Structural Risk Envelope (risk_pct <= 1.40% for F&O / <= 1.25% cash)
-    max_r_pct = 1.40 if mode == "STOCK_FNO" else (0.85 if mode == "INDEX_OPTIONS" else 1.25)
+    # S4.4 Tight Structural Risk Envelope (risk_pct <= 1.40% for F&O / <= 1.25% cash; 20% premium for option contracts)
+    max_r_pct = 20.0 if is_option_contract else (1.40 if mode == "STOCK_FNO" else (0.85 if mode == "INDEX_OPTIONS" else 1.25))
     s4_4 = (risk_pct <= max_r_pct) and (risk_dist > 0.0)
     # S4.5 Confirmed Resumption on Right Side of VWAP (no falling-knife entry; honest pause vs VWAP label!)
     bar_dir_ok = ((cur_c >= cur_o) if side == "LONG" else (cur_c <= cur_o))
@@ -1993,9 +2212,12 @@ def evaluate_9pillar_scorecard(
             s5_2 = (turnover_cr >= min_fno_turn)
             s5_2_det = f"Replay Proxy ₹{turnover_cr:.1f}Cr" if s5_2 else f"Low F&O Flow ₹{turnover_cr:.1f}Cr (<₹{min_fno_turn:.0f}Cr)"
         # S5.3 IV-Crush / Vertical Debit Spread Readiness
-        elevated_iv = (daily_atr_pct >= 3.6) or (gap_atr >= 0.55)
+        if is_option_contract:
+            elevated_iv = ((underlying_atr_pct >= 1.8) if underlying_atr_pct > 0.0 else False) or (gap_atr >= 0.55)
+        else:
+            elevated_iv = (daily_atr_pct >= 3.6) or (gap_atr >= 0.55)
         s5_3 = (not elevated_iv) or bool(strike_info.get("use_debit_spread"))
-        s5_3_det = "Debit Spread Guard" if strike_info.get("use_debit_spread") else (f"Normal IV (ATR {daily_atr_pct:.1f}%)" if s5_3 else "High IV — Use Spread")
+        s5_3_det = "Debit Spread Guard" if strike_info.get("use_debit_spread") else (f"Normal IV (ATR {(underlying_atr_pct if is_option_contract and underlying_atr_pct > 0 else daily_atr_pct):.1f}%)" if s5_3 else "High IV — Use Spread")
         # S5.4 Dealer Gamma / Call-Put Wall Clearance >= 0.5x ATR (or OI unwinding)
         if isinstance(deriv_ctx, dict) and deriv_ctx.get("live"):
             wall_px = float(deriv_ctx.get("call_wall" if side == "LONG" else "put_wall") or 0.0)
@@ -2048,10 +2270,11 @@ def evaluate_9pillar_scorecard(
     bot_secs = (regime_ctx or {}).get("bottom_sectors") or []
 
     # S6.1 3-State Market Regime Alignment (consistent across all stocks: SELECTIVE/CHOP fails S6.1; S6.3 rewards RRS!)
+    reg_side = (opt_directional_side or side) if is_option_contract else side
     if reg_bias == "BULLISH TREND":
-        s6_1 = (side == "LONG")
+        s6_1 = (reg_side == "LONG")
     elif reg_bias == "BEARISH TREND":
-        s6_1 = (side == "SHORT")
+        s6_1 = (reg_side == "SHORT")
     elif reg_bias == "SECTOR ROTATION":
         s6_1 = True
     else:
@@ -2082,7 +2305,7 @@ def evaluate_9pillar_scorecard(
         s6_5_det = f"Leader ({sector})"
 
     p6 = _build_pillar_result(6, "Regime & Sector Rotation", "Regime/Sector", [
-        {"id": "S6.1", "name": "3-State Regime Alignment", "pass": bool(s6_1), "detail": f"{reg_bias} vs {side}"},
+        {"id": "S6.1", "name": "3-State Regime Alignment", "pass": bool(s6_1), "detail": f"{reg_bias} vs {reg_side}"},
         {"id": "S6.2", "name": "Sector Pack-Move", "pass": bool(s6_2), "detail": s6_2_det},
         {"id": "S6.3", "name": "NIFTY Pullback Decoupling", "pass": bool(s6_3), "detail": f"RRS {rrs:+.2f} · Dip {'OK' if nifty_dipped_resilient else 'Weak'}"},
         {"id": "S6.4", "name": "Dispersion / Trend Active", "pass": bool(s6_4), "detail": f"σ_XS {disp_pct:.2f}% · NIFTY ER {nifty_er:.2f}"},
@@ -2601,16 +2824,20 @@ def evaluate_symbol_session(
     opt_quote=None,
     min_pillar_score: int = DEFAULT_MIN_PILLAR_SCORE,
     friction_pct: float = DEFAULT_FRICTION_PCT,
+    expiry_choice: str = "",
+    option_strike_meta=None,
 ):
     """
     Evaluate ONE symbol on ONE trading session using 100% strictly causal bars (zero lookahead!).
-    Computes System 7 v3 9-Pillar × 5-Solution (45-Point) Global Scorecard + 3-Stage Hybrid Exit Ladder.
+    Computes System 7 v3 10-Pillar × 5-Solution (50-Point) Global Scorecard + 3-Stage Hybrid Exit Ladder.
     """
     strat = (strategy or DEFAULT_STRATEGY).lower()
-    is_idx = (mode == "INDEX_OPTIONS")
-    sector = str((target_meta or {}).get("sector") or get_stock_sector(symbol))
+    is_opt_strike = isinstance(option_strike_meta, dict) and bool(option_strike_meta.get("is_option_strike"))
+    is_idx = (mode == "INDEX_OPTIONS") or is_opt_strike
+    sl_mode = "INDEX_OPTION_STRIKE" if is_opt_strike else mode
+    sector = "INDEX" if is_opt_strike else str((target_meta or {}).get("sector") or get_stock_sector(symbol))
     profs = CLASSIC_SL_PROFILES if strat == "classic" else SL_PROFILES
-    prof = profs.get(mode, profs["STOCK_FNO"])
+    prof = profs.get(sl_mode, profs["STOCK_FNO"])
     ex_style = (exit_style or prof["default_exit"]).lower()
     eod_min = EOD_EXIT_CASH_MIN if ex_style == "eod" else EOD_EXIT_OPTIONS_MIN
 
@@ -2697,6 +2924,10 @@ def evaluate_symbol_session(
     orb_close = float(orb_1m[-1]["c"])
     orb_mid = 0.5 * (orb_high + orb_low)
     orb_range = max(orb_high - orb_low, EPS)
+    if is_opt_strike and daily_atr14 <= 0.0:
+        daily_atr14 = max(orb_range * 1.5, ltp * 0.15, TICK_SIZE * 4.0)
+        daily_atr_pct = (daily_atr14 / max(prev_close, EPS)) * 100.0
+        crabel_stretch = daily_atr14 * 0.25
     orb_body_pct = abs(orb_close - orb_open) / orb_range
     gap_atr = abs(orb_open - prev_close) / max(daily_atr14, EPS) if daily_atr14 > 0.0 else 0.0
 
@@ -2780,8 +3011,10 @@ def evaluate_symbol_session(
         day_5m, orb_min, prev_vah, prev_val, orb_high, orb_low, orb_open, orb_close
     )
 
-    # Initial Directional Bias (Dynamic in hybrid/profile/quant; fixed 1st-candle in classic)
-    if (not is_session_surge) and (not is_doji_open):
+    # Initial Directional Bias (Dynamic in hybrid/profile/quant; fixed 1st-candle in classic; LONG premium for option strikes)
+    if is_opt_strike:
+        side = "LONG"
+    elif (not is_session_surge) and (not is_doji_open):
         if is_doji:
             return {
                 "symbol": symbol, "sector": sector, "session": target_sess, "qualified": False,
@@ -2837,7 +3070,7 @@ def evaluate_symbol_session(
     sgn = 1 if side == "LONG" else -1
     entry_trigger = _calc_trigger(side)
     spot_sl, tgt_1_legacy, risk_dist, risk_pct, sl_basis = compute_exact_sl_and_targets(
-        entry_trigger, daily_atr14, side, mode, orb_high, orb_low, strategy=strat
+        entry_trigger, daily_atr14, side, sl_mode, orb_high, orb_low, strategy=strat
     )
 
     atr_5m_series = compute_wilder_atr(
@@ -3037,7 +3270,7 @@ def evaluate_symbol_session(
                     else ((struct_anchor + 0.25 * a5_ent) if (struct_anchor > 0.0 and side == "SHORT") else 0.0)
                 )
                 spot_sl, _, risk_dist, risk_pct, sl_basis = compute_exact_sl_and_targets(
-                    entry_px, daily_atr14, side, mode, orb_high, orb_low,
+                    entry_px, daily_atr14, side, sl_mode, orb_high, orb_low,
                     structural_anchor=buf_anchor, strategy=strat
                 )
                 tgt_1, tgt_2 = _compute_3stage_targets(entry_px, risk_dist, side)
@@ -3090,7 +3323,7 @@ def evaluate_symbol_session(
                 a5_re = float(atr_5m_by_open.get(m_open) or (daily_atr14 * 0.14))
                 buf_re = (bvw - 0.25 * a5_re) if side == "LONG" else (bvw + 0.25 * a5_re)
                 spot_sl, _, risk_dist, risk_pct, sl_basis = compute_exact_sl_and_targets(
-                    entry_px, daily_atr14, side, mode, orb_high, orb_low, structural_anchor=buf_re, strategy=strat
+                    entry_px, daily_atr14, side, sl_mode, orb_high, orb_low, structural_anchor=buf_re, strategy=strat
                 )
                 tgt_1, tgt_2 = _compute_3stage_targets(entry_px, risk_dist, side)
                 active_sl = spot_sl
@@ -3358,13 +3591,23 @@ def evaluate_symbol_session(
     risk_budget = max(0.0, float(capital or 0.0) * (eff_risk_pct / 100.0))
     actual_cap_risk_pct = eff_risk_pct
     high_iv_mode = (daily_atr_pct >= 3.6) or (gap_atr >= 0.55)
-    if mode in ("STOCK_FNO", "INDEX_OPTIONS") and target_meta:
+    if is_opt_strike:
+        strike_info = dict(option_strike_meta.get("preset_strike_info") or {})
+        lot_sz = int(strike_info.get("lot_size") or option_strike_meta.get("lot_size") or 0)
+        if lot_sz > 0:
+            per_lot_risk = max(1.0, risk_dist * lot_sz)
+            lots = max(1, int(risk_budget // per_lot_risk)) if risk_budget > 0 else 1
+            risk_inr = int(round(lots * per_lot_risk))
+            actual_cap_risk_pct = round((risk_inr / max(float(capital or 1.0), EPS)) * 100.0, 2)
+            qty_label = f"{lots} Lot ({lots * lot_sz} qty) · ~Rs.{risk_inr:,} ({actual_cap_risk_pct:.2f}%)"
+    elif mode in ("STOCK_FNO", "INDEX_OPTIONS") and target_meta:
         strike_info = select_atm_option_strike(
             target_meta, side, entry_px,
             prefer_itm1=(strat != "classic"),
             ref_sess=target_sess,
             target_1_px=tgt_1,
             high_iv_mode=high_iv_mode,
+            expiry_choice=expiry_choice,
         )
         if strike_info and strike_info["lot_size"] > 0:
             per_lot_risk = max(1.0, risk_dist * strike_info["est_delta"] * strike_info["lot_size"])
@@ -3384,6 +3627,8 @@ def evaluate_symbol_session(
     av_eval = float(avwap_by_min.get(int(eval_b["min_close"])) or 0.0)
     a5_eval = float(atr_5m_by_open.get(int(eval_b["min_open"])) or (daily_atr14 * 0.14))
     day_1m_eval = [x for x in day_1m if int(x["min"]) < int(eval_b["min_close"])]
+    opt_dir_side = ("LONG" if str(option_strike_meta.get("opt_type") or "CE") == "CE" else "SHORT") if is_opt_strike else ""
+    u_atr_pct = float(option_strike_meta.get("underlying_atr_pct") or 0.0) if is_opt_strike else 0.0
     scorecard_9p = evaluate_9pillar_scorecard(
         eval_win, eval_b, side,
         symbol=symbol, sector=sector, mode=mode, strategy=strat, state=state, playbook=playbook,
@@ -3404,6 +3649,9 @@ def evaluate_symbol_session(
         hist_days_rvol=hist_days, time_stop_min=time_stop_min,
         risk_pct_actual=actual_cap_risk_pct, min_pillar_score=min_pillar_score, friction_pct=friction_pct,
         day_1m_causal=day_1m_eval,
+        is_option_contract=is_opt_strike,
+        opt_directional_side=opt_dir_side,
+        underlying_atr_pct=u_atr_pct,
     )
 
     # Composite Institutional Quality Score (powered directly by 10-Pillar 50-Point Scorecard!)
@@ -3412,11 +3660,14 @@ def evaluate_symbol_session(
     all10_bonus = 15.0 if scorecard_9p["all_10_good"] else 0.0
     inst_rank_score = round(rvol_capped + p10_part + all10_bonus, 1)
 
-    action_label = (
-        ("BUY CASH" if side == "LONG" else "SELL CASH")
-        if mode == "CASH_EQUITY"
-        else ("BUY CE" if side == "LONG" else "BUY PE")
-    )
+    if is_opt_strike:
+        action_label = "BUY CE" if str(option_strike_meta.get("opt_type") or "CE") == "CE" else "BUY PE"
+    else:
+        action_label = (
+            ("BUY CASH" if side == "LONG" else "SELL CASH")
+            if mode == "CASH_EQUITY"
+            else ("BUY CE" if side == "LONG" else "BUY PE")
+        )
 
     # Clear, honest pending-setup diagnostics so UI never prints confusing "Buy-Close @ 3053" when LTP is 3055 or below SL!
     day_rng_final = max(float(xb["h"]) for xb in day_5m) - min(float(xb["l"]) for xb in day_5m)
@@ -3552,6 +3803,16 @@ def evaluate_symbol_session(
         "all_9_pillars_good": scorecard_9p["all_10_good"],
         "pillar_compact": scorecard_9p["compact"],
         "pillar_verdict": scorecard_9p["verdict"],
+        # Index Option Strike Metadata (populated when evaluating individual ±5 strikes)
+        "is_option_strike": is_opt_strike,
+        "underlying_symbol": str(option_strike_meta.get("underlying_symbol") or "") if is_opt_strike else "",
+        "underlying_spot": float(option_strike_meta.get("underlying_spot") or 0.0) if is_opt_strike else 0.0,
+        "strike": float(option_strike_meta.get("strike") or 0.0) if is_opt_strike else 0.0,
+        "opt_type": str(option_strike_meta.get("opt_type") or "") if is_opt_strike else "",
+        "strike_offset": int(option_strike_meta.get("strike_offset") or 0) if is_opt_strike else 0,
+        "moneyness": str(option_strike_meta.get("moneyness") or "") if is_opt_strike else "",
+        "expiry": str((option_strike_meta or {}).get("expiry") or ((strike_info or {}).get("expiry") or "")),
+        "expiry_label": str((option_strike_meta or {}).get("expiry_label") or ""),
     }
 
 
@@ -3613,6 +3874,99 @@ def select_top_stocks_in_play(results, top_n: int = DEFAULT_TOP_N, rvol_mode: st
 
     picked.sort(key=_rank_key, reverse=True)
     return picked[:n]
+
+
+def _row_uid(r) -> str:
+    """Stable unique key for a stock or index option strike row."""
+    if not isinstance(r, dict):
+        return ""
+    if r.get("is_option_strike"):
+        si = r.get("strike_info") or {}
+        if si.get("contract"):
+            return str(si["contract"])
+    return str(r.get("symbol") or "")
+
+
+def build_dual_top5_lists(rows, top_k: int = DEFAULT_TOP_LIST_N):
+    """
+    Dual Institutional Top-K Sorting Engine (default Top 5 each):
+      - List 1 ('by_pillars'): Sorted strictly by Pillars Cleared out of 10 (pillars_good_10 desc),
+        tie-broken by total_50 desc, min_pillar_score desc, status priority, RVOL desc -> Top K.
+      - List 2 ('by_score')  : Sorted strictly by Total Score out of 50 (pillar_total_50 desc),
+        tie-broken by pillars_good_10 desc, min_pillar_score desc, status priority, RVOL desc -> Top K.
+      - Intersection ('both_rows' / 'both_keys'): Exact setups that made BOTH Top-K lists!
+    """
+    k = max(1, int(top_k or DEFAULT_TOP_LIST_N))
+    valid = [r for r in (rows or []) if isinstance(r, dict) and r.get("status")]
+    st_ord = {
+        "ACTIVE": 0, "IN_TREND": 1, "PENDING": 2, "TRAIL_EXIT": 3, "EOD_EXIT": 4,
+        "TIME_VWAP_EXIT": 5, "STALL_EXIT_10AM": 6, "SL_HIT": 7, "EXPIRED": 8,
+    }
+
+    # Deduplicate by _row_uid keeping best-scored instance if duplicates ever appear
+    dedup = {}
+    for r in valid:
+        uid = _row_uid(r)
+        if not uid:
+            continue
+        prev = dedup.get(uid)
+        if prev is None or (
+            int(r.get("pillars_good_10") or r.get("pillars_good_9") or 0),
+            int(r.get("pillar_total_50") or r.get("pillar_total_45") or 0),
+        ) > (
+            int(prev.get("pillars_good_10") or prev.get("pillars_good_9") or 0),
+            int(prev.get("pillar_total_50") or prev.get("pillar_total_45") or 0),
+        ):
+            dedup[uid] = r
+    pool = list(dedup.values())
+
+    by_pillars = sorted(
+        pool,
+        key=lambda x: (
+            -int(x.get("pillars_good_10") or x.get("pillars_good_9") or 0),
+            -int(x.get("pillar_total_50") or x.get("pillar_total_45") or 0),
+            -int(x.get("min_pillar_score") or 0),
+            st_ord.get(x.get("status"), 9),
+            -float(x.get("rvol") or 0.0),
+            _row_uid(x),
+        ),
+    )[:k]
+
+    by_score = sorted(
+        pool,
+        key=lambda x: (
+            -int(x.get("pillar_total_50") or x.get("pillar_total_45") or 0),
+            -int(x.get("pillars_good_10") or x.get("pillars_good_9") or 0),
+            -int(x.get("min_pillar_score") or 0),
+            st_ord.get(x.get("status"), 9),
+            -float(x.get("rvol") or 0.0),
+            _row_uid(x),
+        ),
+    )[:k]
+
+    rank_pillars = {_row_uid(r): i + 1 for i, r in enumerate(by_pillars)}
+    rank_score = {_row_uid(r): i + 1 for i, r in enumerate(by_score)}
+    both_keys = set(rank_pillars.keys()) & set(rank_score.keys())
+    both_rows = [r for r in by_pillars if _row_uid(r) in both_keys]
+
+    combined_unique = []
+    seen = set()
+    for r in by_pillars + by_score:
+        uid = _row_uid(r)
+        if uid not in seen:
+            seen.add(uid)
+            combined_unique.append(r)
+
+    return {
+        "top_k": k,
+        "by_pillars": by_pillars,
+        "by_score": by_score,
+        "rank_pillars": rank_pillars,
+        "rank_score": rank_score,
+        "both_keys": both_keys,
+        "both_rows": both_rows,
+        "combined_unique": combined_unique,
+    }
 
 
 # ==============================================================================
@@ -3771,11 +4125,28 @@ def compare_models_on_bundles(bundles, all_sessions, nifty_ctx, mode: str, exit_
 # ==============================================================================
 # 5. CONSOLE OUTPUT + 10-PILLAR MOBILE-RESPONSIVE HTML REPORT + GMAIL SMTP ALERTS
 # ==============================================================================
+def _fmt_offset_tag(r) -> str:
+    """Format ±strike step distance from ATM for index option strikes."""
+    if not r.get("is_option_strike"):
+        return ""
+    off = int(r.get("strike_offset") or 0)
+    off_s = "ATM" if off == 0 else (f"+{off}" if off > 0 else f"{off}")
+    mon = str(r.get("moneyness") or "")
+    return f"{mon} ({off_s} step)" if mon else f"{off_s} step"
+
+
 def print_console_report(selected, total_scanned: int, mode: str, snap_label: str, orb_min: int,
                          exit_style: str, strategy: str = DEFAULT_STRATEGY, regime_ctx=None,
-                         compare_res=None, min_pillar_score: int = DEFAULT_MIN_PILLAR_SCORE):
+                         compare_res=None, min_pillar_score: int = DEFAULT_MIN_PILLAR_SCORE,
+                         top_list_n: int = DEFAULT_TOP_LIST_N, strike_rows=None, expiry_meta=None):
     valid_sel = [r for r in (selected or []) if isinstance(r, dict) and r.get("status")]
-    all10_list = [r for r in valid_sel if r.get("all_10_pillars_good", r.get("all_9_pillars_good"))]
+    valid_strikes = [r for r in (strike_rows or []) if isinstance(r, dict) and r.get("status")]
+    k = max(1, int(top_list_n or DEFAULT_TOP_LIST_N))
+    is_idx_mode = (mode == "INDEX_OPTIONS")
+    primary_pool = valid_strikes if (is_idx_mode and valid_strikes) else valid_sel
+    dual = build_dual_top5_lists(primary_pool, top_k=k)
+    all10_list = [r for r in primary_pool if r.get("all_10_pillars_good", r.get("all_9_pillars_good"))]
+
     print("\n" + "=" * 158)
     print(f" SYSTEM 7 v3 [{strategy.upper()}] — 10-PILLAR × 5-SOLUTION (50-PT) GLOBAL ENGINE [{mode}] | {snap_label} | {orb_min}m ORB | Exit: {exit_style.upper()}")
     if isinstance(regime_ctx, dict):
@@ -3790,104 +4161,126 @@ def print_console_report(selected, total_scanned: int, mode: str, snap_label: st
             f"Breadth: {regime_ctx['breadth_vwap_pct']:.1f}% >VWAP · Adv {adv_n}/Dec {dec_n} ({adv_p:.1f}%) · VolBrd {regime_ctx.get('vol_breadth_pct', 50):.1f}% · σ_XS {regime_ctx.get('dispersion_pct', 0):.2f}%"
         )
         print(f" SECTOR ROTATION: Leaders [{top_s}]  |  Laggards [{bot_s}]")
+    if isinstance(expiry_meta, dict) and expiry_meta.get("choice"):
+        exp_sum = expiry_meta.get("summary") or expiry_meta.get("choice")
+        avail_s = ", ".join((expiry_meta.get("available_expiries") or [])[:6]) or "--"
+        sw = int(expiry_meta.get("strike_steps") or DEFAULT_INDEX_STRIKE_WINDOW)
+        st_cnt = int(expiry_meta.get("strikes_evaluated") or len(valid_strikes))
+        print(f" EXPIRY CHOICE: --expiry {expiry_meta['choice']} -> {exp_sum} | Strike Window: Strictly ±{sw} strikes from Index Spot ({st_cnt} strikes evaluated)")
+        print(f" AVAILABLE EXPIRIES: {avail_s}")
     print(
-        f" Scanned: {total_scanned} live NSE scrips | Candidates: {len(valid_sel)} | "
-        f"★ ALL-10-PILLARS GOOD (10/10, every pillar >= {min_pillar_score}/5): {len(all10_list)}"
+        f" Scanned: {total_scanned} NSE symbols | Dual Top-{k} Lists: List 1 (Pillars /10) & List 2 (Score /50) | "
+        f"★ Passed BOTH Lists: {len(dual['both_rows'])} | ★ All-10-Good (≥{min_pillar_score}/5): {len(all10_list)}"
     )
     print("=" * 158)
     if compare_res and compare_res.get("text"):
         print(compare_res["text"])
         print("=" * 158)
-    if not valid_sel:
+
+    # In INDEX_OPTIONS mode, first print the compact Underlying Index overview!
+    if is_idx_mode and valid_sel:
+        print(" UNDERLYING INDEX OVERVIEW (SPOT CONTEXT)")
+        print("-" * 158)
+        for r in valid_sel:
+            p10_ok = int(r.get("pillars_good_10") or 0)
+            p10_tot = int(r.get("pillar_total_50") or 0)
+            si = r.get("strike_info") or {}
+            print(
+                f"  {r['symbol']:<12} Spot {r['ltp']:>9.2f} ({r['day_chg_pct']:+.2f}%) | ORB {r['orb_low']:.2f}-{r['orb_high']:.2f} | "
+                f"{r['action_label']:<7} [{r['status']:<10}] | Index 10P: {p10_ok}/10 ({p10_tot}/50) | Ref ITM-1: {si.get('contract', '--')}"
+            )
+        print("=" * 158)
+
+    if not primary_pool:
         print("  NO QUALIFYING INSTITUTIONAL SETUPS IN THIS SNAPSHOT — STAY CASH.")
         print("=" * 158)
         return
-    if all10_list:
-        a10_syms = ", ".join(f"{r['symbol']} ({r.get('pillar_total_50', 0)}/50 {r['action_label']})" for r in all10_list)
-        print(f" ★ ELITE ALL-10-PILLARS GOOD STOCKS: {a10_syms}")
-        print("-" * 158)
-    hdr = f"{'SYMBOL':<11} {'SECTOR':<9} {'RVOL':>5} {'ACTION':<7} {'PLAYBOOK':<16} {'ENT@':>5} {'STATUS':<12} {'ENTRY':>8} {'LTP':>8} {'MOVE':>7} {'SL':>8} {'10P SCORE':<13} {'STRIKE / QTY'}"
-    print(hdr)
-    print("-" * 158)
-    status_order = {"ACTIVE": 0, "IN_TREND": 1, "PENDING": 2, "TRAIL_EXIT": 3, "EOD_EXIT": 4, "TIME_VWAP_EXIT": 5, "STALL_EXIT_10AM": 6, "SL_HIT": 7, "EXPIRED": 8}
-    ordered = sorted(
-        valid_sel,
-        key=lambda x: (
-            0 if x.get("all_10_pillars_good", x.get("all_9_pillars_good")) else 1,
-            status_order.get(x["status"], 9),
-            -int(x.get("pillars_good_10") or x.get("pillars_good_9") or 0),
-            -int(x.get("pillar_total_50") or x.get("pillar_total_45") or 0),
-            -float(x["rvol"]),
-        ),
-    )
-    for r in ordered:
-        et_str = str(r.get("entry_time") or "--")
-        mv_str = f"{r['move_r']:+.2f}R" if r["entry_time"] else "WAIT"
-        stk = r["strike_info"]["contract"] if r.get("strike_info") else "CASH"
-        oq = r.get("opt_quote")
-        if isinstance(oq, dict) and oq.get("opt_ltp", 0) > 0:
-            fb = " [USE FUT/CASH]" if oq.get("fallback_vehicle") else ""
-            stk += f" [₹{oq['opt_ltp']:.1f} · Spr {oq['opt_spread_pct']:.2f}%{fb}]"
-        elif r.get("strike_info"):
-            stk += " [Replay Proxy]"
-        rvol_tag = "S" if r.get("rvol_source") == "SESSION" else "O"
-        p10_tot = int(r.get("pillar_total_50") or 0)
-        p10_ok = int(r.get("pillars_good_10") or 0)
-        star = "★" if r.get("all_10_pillars_good") else " "
-        p10_str = f"{star}{p10_tot:>2}/50 ({p10_ok}/10)"
-        sec_str = str(r.get("sector") or "OTHER")[:9]
-        print(
-            f"{r['symbol']:<11} {sec_str:<9} {r['rvol']:>4.1f}{rvol_tag} {r['action_label']:<7} {str(r.get('playbook') or '')[:16]:<16} "
-            f"{et_str:>5} {r['status']:<12} {r['entry_px']:>8.2f} {r['ltp']:>8.2f} {mv_str:>7} {r['spot_sl']:>8.2f} {p10_str:<13} {stk} | {r['qty_label']}"
+
+    if dual["both_rows"]:
+        b_lbl = "STRIKES" if (is_idx_mode and valid_strikes) else "STOCKS"
+        b_txt = ", ".join(
+            f"{r['symbol']} ({int(r.get('pillars_good_10') or 0)}/10 · {int(r.get('pillar_total_50') or 0)}/50 · "
+            f"#P{dual['rank_pillars'].get(_row_uid(r), '-')} / #S{dual['rank_score'].get(_row_uid(r), '-')})"
+            for r in dual["both_rows"]
         )
-        sc10 = r.get("scorecard_10p") or r.get("scorecard_9p") or {}
-        if sc10.get("pillars"):
-            broken_all = []
-            for p in sc10["pillars"]:
-                for b in (p.get("broken_items") or []):
-                    broken_all.append(f"P{p['id']}:{b}")
-            brk_txt = " | ".join(broken_all[:6]) + (f" (+{len(broken_all) - 6} more)" if len(broken_all) > 6 else "") if broken_all else "ALL 50 SOLUTIONS INTACT"
-            print(f"    -> [{sc10.get('verdict', '')}] {sc10.get('compact', '')}")
-            print(f"       Broken: {brk_txt}  |  T1 {r.get('target_1', 0):.2f} · T2 {r.get('target_2', 0):.2f} · MAE -{r.get('mae_r', 0):.2f}R / MFE +{r.get('mfe_r', 0):.2f}R")
-    print("=" * 158)
+        print(f" ★ {b_lbl} PASSING BOTH TOP-{k} LISTS ({len(dual['both_rows'])}): {b_txt}")
+        print("=" * 158)
+
+    def _print_ranked_list(list_title: str, rows_list, sort_tag: str):
+        print(f"\n {list_title} (Top {len(rows_list)} of {len(primary_pool)})")
+        print("-" * 158)
+        hdr = f"{'RK':<3} {'BOTH':<4} {'SYMBOL / CONTRACT':<22} {'TAG/SEC':<14} {'RVOL':>5} {'ACTION':<7} {'STATUS':<11} {'ENTRY':>8} {'LTP':>8} {'SL':>8} {'PILLARS':<8} {'SCORE':<7} {'STRIKE / EXPIRY / QTY'}"
+        print(hdr)
+        print("-" * 158)
+        for idx_i, r in enumerate(rows_list, 1):
+            uid = _row_uid(r)
+            in_both = "★YES" if uid in dual["both_keys"] else " -- "
+            rvol_tag = "S" if r.get("rvol_source") == "SESSION" else "O"
+            p10_ok = int(r.get("pillars_good_10") or 0)
+            p10_tot = int(r.get("pillar_total_50") or 0)
+            sec_str = (_fmt_offset_tag(r) if r.get("is_option_strike") else str(r.get("sector") or "OTHER"))[:14]
+            stk = r["strike_info"]["contract"] if r.get("strike_info") else "CASH"
+            oq = r.get("opt_quote")
+            if isinstance(oq, dict) and oq.get("opt_ltp", 0) > 0:
+                fb = " [USE FUT/CASH]" if oq.get("fallback_vehicle") else ""
+                stk += f" [₹{oq['opt_ltp']:.1f} · Spr {oq['opt_spread_pct']:.2f}%{fb}]"
+            elif r.get("strike_info"):
+                stk += " [Replay Proxy]"
+            print(
+                f"#{idx_i:<2} {in_both:<4} {str(r['symbol'])[:22]:<22} {sec_str:<14} {r['rvol']:>4.1f}{rvol_tag} "
+                f"{r['action_label']:<7} {r['status']:<11} {r['entry_px']:>8.2f} {r['ltp']:>8.2f} {r['spot_sl']:>8.2f} "
+                f"{p10_ok:>2}/10    {p10_tot:>2}/50   {stk} | {r['qty_label']}"
+            )
+            sc10 = r.get("scorecard_10p") or r.get("scorecard_9p") or {}
+            if sc10.get("pillars"):
+                broken_all = []
+                for p in sc10["pillars"]:
+                    for b in (p.get("broken_items") or []):
+                        broken_all.append(f"P{p['id']}:{b}")
+                brk_txt = " | ".join(broken_all[:5]) + (f" (+{len(broken_all) - 5} more)" if len(broken_all) > 5 else "") if broken_all else "ALL 50 SOLUTIONS INTACT"
+                other_rk = f"Score #{dual['rank_score'][uid]}" if (sort_tag == "pillars" and uid in dual["rank_score"]) else (
+                    f"Pillars #{dual['rank_pillars'][uid]}" if (sort_tag == "score" and uid in dual["rank_pillars"]) else "Single-List"
+                )
+                print(f"    -> [{other_rk}] {sc10.get('compact', '')} | T1 {r.get('target_1', 0):.2f} · T2 {r.get('target_2', 0):.2f}")
+                print(f"       Broken: {brk_txt}")
+        print("=" * 158)
+
+    entity_lbl = "INDEX OPTION STRIKES (±5 OF SPOT)" if (is_idx_mode and valid_strikes) else "STOCKS"
+    _print_ranked_list(f"LIST 1 — TOP {k} {entity_lbl} BY PILLARS CLEARED (OUT OF 10)", dual["by_pillars"], "pillars")
+    _print_ranked_list(f"LIST 2 — TOP {k} {entity_lbl} BY TOTAL SCORE (OUT OF 50)", dual["by_score"], "score")
 
 
 def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, orb_min: int,
                       exit_style: str, backtest_text: str = "", strategy: str = DEFAULT_STRATEGY,
-                      regime_ctx=None, compare_res=None, min_pillar_score: int = DEFAULT_MIN_PILLAR_SCORE) -> str:
+                      regime_ctx=None, compare_res=None, min_pillar_score: int = DEFAULT_MIN_PILLAR_SCORE,
+                      top_list_n: int = DEFAULT_TOP_LIST_N, strike_rows=None, expiry_meta=None) -> str:
     """
     100% Mobile-Compatible, Gmail-Safe (Android/iOS/Web), Outlook-Safe & PDF Print-Proof
-    Institutional 10-Pillar Signal Card Report:
+    Institutional 10-Pillar Dual Top-5 Report:
       - Zero CSS Grid & Zero Flexbox (pure nested HTML tables with fluid 100% widths).
-      - Card-per-stock architecture (max-width: 820px) with 2x2 Execution Grid + 5x2
-        10-Pillar Matrix + full-width Broken Solutions audit trail -> ZERO horizontal
-        scroll on 360px–430px smartphones even if an email client strips <style> blocks!
-      - Progressive @media (max-width: 600px) stacks card headers cleanly on mobile,
-        and @media print produces razor-sharp high-contrast light-mode PDFs.
+      - Always presents TWO cleanly separated Top-5 lists:
+          1) LIST 1: Top 5 by Pillars Cleared (out of 10)
+          2) LIST 2: Top 5 by Total Score (out of 50)
+        plus a gold ★ PASSED BOTH TOP-5 LISTS banner & card badges!
+      - In INDEX_OPTIONS mode: displays Underlying Index Overview + Expiry Selector Banner +
+        strictly ±5 Index Option Strikes passing BOTH lists, List 1 (Top 5 by Pillars/10),
+        and List 2 (Top 5 by Score/50).
     """
     valid_sel = [r for r in (selected or []) if isinstance(r, dict) and r.get("status")]
-    tier_all10 = [r for r in valid_sel if r.get("all_10_pillars_good", r.get("all_9_pillars_good"))]
-    all10_syms = {r.get("symbol") for r in tier_all10}
-    tier_live = [r for r in valid_sel if r["status"] in ("ACTIVE", "IN_TREND") and r.get("symbol") not in all10_syms]
-    tier_watch = [r for r in valid_sel if r["status"] == "PENDING" and r.get("symbol") not in all10_syms]
-    tier_closed = [
-        r for r in valid_sel
-        if r["status"] in ("TRAIL_EXIT", "EOD_EXIT", "TIME_VWAP_EXIT", "STALL_EXIT_10AM", "SL_HIT", "EXPIRED")
-        and r.get("symbol") not in all10_syms
-    ]
+    valid_strikes = [r for r in (strike_rows or []) if isinstance(r, dict) and r.get("status")]
+    k = max(1, int(top_list_n or DEFAULT_TOP_LIST_N))
+    is_idx_mode = (mode == "INDEX_OPTIONS")
+    use_strike_lists = is_idx_mode and bool(valid_strikes)
+    primary_pool = valid_strikes if use_strike_lists else valid_sel
+    dual = build_dual_top5_lists(primary_pool, top_k=k)
 
-    tier_all10.sort(key=lambda x: (0 if x["status"] in ("ACTIVE", "IN_TREND") else 1, -int(x.get("pillar_total_50") or x.get("pillar_total_45") or 0), -float(x["rvol"])))
-    tier_live.sort(key=lambda x: (0 if x["status"] == "ACTIVE" else 1, -int(x.get("pillars_good_10") or x.get("pillars_good_9") or 0), -int(x.get("pillar_total_50") or x.get("pillar_total_45") or 0), -float(x["rvol"])))
-    tier_watch.sort(key=lambda x: (-int(x.get("pillars_good_10") or x.get("pillars_good_9") or 0), -int(x.get("pillar_total_50") or x.get("pillar_total_45") or 0), -float(x["rvol"])))
-    closed_ord = {"TRAIL_EXIT": 0, "EOD_EXIT": 1, "TIME_VWAP_EXIT": 2, "STALL_EXIT_10AM": 3, "SL_HIT": 4, "EXPIRED": 5}
-    tier_closed.sort(key=lambda x: (closed_ord.get(x["status"], 9), -float(x.get("realized_r") or 0.0)))
-
-    all10_cnt = len(tier_all10)
-    act_cnt = sum(1 for r in valid_sel if r["status"] == "ACTIVE")
-    trd_cnt = sum(1 for r in valid_sel if r["status"] == "IN_TREND")
-    pnd_cnt = sum(1 for r in valid_sel if r["status"] == "PENDING")
-    win_cnt = sum(1 for r in valid_sel if r["status"] in ("TRAIL_EXIT", "EOD_EXIT", "TIME_VWAP_EXIT") and float(r.get("realized_r") or 0.0) >= 0)
-    sl_cnt = sum(1 for r in valid_sel if r["status"] == "SL_HIT")
+    all10_cnt = sum(1 for r in primary_pool if r.get("all_10_pillars_good", r.get("all_9_pillars_good")))
+    both_cnt = len(dual["both_rows"])
+    act_cnt = sum(1 for r in primary_pool if r["status"] == "ACTIVE")
+    trd_cnt = sum(1 for r in primary_pool if r["status"] == "IN_TREND")
+    pnd_cnt = sum(1 for r in primary_pool if r["status"] == "PENDING")
+    win_cnt = sum(1 for r in primary_pool if r["status"] in ("TRAIL_EXIT", "EOD_EXIT", "TIME_VWAP_EXIT") and float(r.get("realized_r") or 0.0) >= 0)
+    sl_cnt = sum(1 for r in primary_pool if r["status"] == "SL_HIT")
 
     badge_base = (
         "display:inline-block;max-width:100%;box-sizing:border-box;padding:3px 7px;"
@@ -4001,7 +4394,6 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             for bi in (p.get("broken_items") or []):
                 broken_notes.append(f"P{pid}·{bi}")
 
-        # 5-column × 2-row matrix — fits 360px phones (~64px per chip) & 820px desktop cleanly with zero overflow!
         cols_per_row = 5
         grid_rows = []
         for idx in range(0, len(chip_tds), cols_per_row):
@@ -4035,32 +4427,59 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
 
         return f"{grid_html}{brk_html}", verdict_pill
 
-    def _render_stock_card(r):
+    def _render_stock_card(r, rank_num: int, sort_kind: str):
+        uid = _row_uid(r)
+        in_both = uid in dual["both_keys"]
         is_elite = bool(r.get("all_10_pillars_good", r.get("all_9_pillars_good")))
-        card_bg = "#071a14" if is_elite else "#0f172a"
-        card_brd = "#10b981" if is_elite else "#24344d"
-        cell_bg = "#0a221b" if is_elite else "#111c2e"
-        cell_brd = "#14532d" if is_elite else "#1e293b"
+        card_bg = "#071a14" if (is_elite or in_both) else "#0f172a"
+        card_brd = "#fbbf24" if in_both else ("#10b981" if is_elite else "#24344d")
+        cell_bg = "#0a221b" if (is_elite or in_both) else "#111c2e"
+        cell_brd = "#14532d" if (is_elite or in_both) else "#1e293b"
 
-        dir_c = "#34d399" if r["side"] == "LONG" else "#f87171"
-        dir_bg = "#052e16" if r["side"] == "LONG" else "#450a0a"
+        is_opt_s = bool(r.get("is_option_strike"))
+        is_ce_or_long = (r.get("opt_type") == "CE") if is_opt_s else (r["side"] == "LONG")
+        dir_c = "#34d399" if is_ce_or_long else "#f87171"
+        dir_bg = "#052e16" if is_ce_or_long else "#450a0a"
         mv_c = "#34d399" if float(r.get("move_r") or 0.0) >= 0 else "#f87171"
         sl_c = "#34d399" if r.get("sl_stage") != "INIT" else "#fbbf24"
         rv_col = "#c084fc" if r.get("is_session_surge") else "#38bdf8"
         open_rv = float(r.get("open_rvol", r["rvol"]) or 0.0)
         cum_rv = float(r.get("cum_rvol", r["rvol"]) or 0.0)
-        sec_lbl = html_lib.escape(str(r.get("sector") or "OTHER"))
+        sec_lbl = html_lib.escape(_fmt_offset_tag(r) if is_opt_s else str(r.get("sector") or "OTHER"))
+
+        p10_ok = int(r.get("pillars_good_10") or r.get("pillars_good_9") or 0)
+        p10_tot = int(r.get("pillar_total_50") or r.get("pillar_total_45") or 0)
+        rk_p = dual["rank_pillars"].get(uid)
+        rk_s = dual["rank_score"].get(uid)
+
+        # Rank & Sort-Key Ribbon (makes List 1 vs List 2 & Both-List overlap unmistakable at a glance!)
+        primary_metric = (
+            f"<b>#{rank_num}</b> · <b style='color:#fbbf24;'>{p10_ok}/10 Pillars</b> ({p10_tot}/50)"
+            if sort_kind == "pillars"
+            else f"<b>#{rank_num}</b> · <b style='color:#38bdf8;'>{p10_tot}/50 Score</b> ({p10_ok}/10)"
+        )
+        both_badge = (
+            f"<span class='s7-badge' style='display:inline-block;padding:2px 6px;border-radius:4px;"
+            f"background-color:#78350f;color:#fef08a;border:1px solid #f59e0b;font-weight:800;font-size:9.5px;margin-left:5px;'>"
+            f"★ BOTH LISTS (#{rk_p} P · #{rk_s} S)</span>"
+            if in_both
+            else ""
+        )
 
         tags = []
-        if r.get("is_nr7"):
-            tags.append("NR7")
-        if r.get("is_narrow_cpr"):
-            tags.append("NarrowCPR")
+        if is_opt_s:
+            tags.append(f"Spot {r.get('underlying_symbol', '')} {float(r.get('underlying_spot') or 0):.1f}")
+            if r.get("expiry_label"):
+                tags.append(str(r["expiry_label"]))
+        else:
+            if r.get("is_nr7"):
+                tags.append("NR7")
+            if r.get("is_narrow_cpr"):
+                tags.append("NarrowCPR")
         tags.append(f"N20:{r.get('noise_20', 0):.2f}")
         tags.append(str(r.get("opening_type") or "").replace("OPEN_", ""))
         tag_line = " · ".join(t for t in tags if t)
 
-        # Timing line (zero truncation on mobile)
         qt = html_lib.escape(str(r.get("qualify_time") or "--"))
         q_lbl = "Sess" if r.get("is_session_surge") else "Open"
         et = html_lib.escape(str(r.get("entry_time") or ""))
@@ -4072,13 +4491,12 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             ent_time_html = "<span style='color:#94a3b8;'>Ent: --</span>"
         xt_html = f" · <span style='color:#f87171;'>Exit: {xt}</span>" if xt else ""
 
-        # Strike & Qty details
         si = r.get("strike_info") or {}
         stk_name = si.get("contract") or "CASH / FUT"
         dte_val = si.get("dte")
         mon_tag = f"{si.get('moneyness')} ({si.get('est_delta', 0.64):.2f}Δ)" if si.get("moneyness") else ""
         dte_tag = f" · {dte_val}d DTE" if dte_val is not None else ""
-        roll_tag = " [ROLLED]" if si.get("rolled_next_month") else ""
+        roll_tag = " [ROLLED]" if (si.get("rolled_next_month") and not is_opt_s) else ""
         meta_strike = (mon_tag + dte_tag + roll_tag).lstrip(" ·")
 
         spread_hint = ""
@@ -4096,7 +4514,6 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
         else:
             oq_line = ""
 
-        # Trigger / LTP / Excursion
         is_pending = (r["status"] == "PENDING")
         if is_pending:
             dist_trig_pct = ((r["entry_px"] - r["ltp"]) / max(r["ltp"], EPS)) * 100.0 * (1 if r["side"] == "LONG" else -1)
@@ -4124,6 +4541,8 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             if (not is_pending and r.get("chandelier_sl", 0) > 0)
             else "<div style='font-size:9.8px;color:#94a3b8;margin-top:2px;'>Trail: Post-Entry · 50/30/20%</div>"
         )
+        strike_box_lbl = "Option Strike · Expiry &amp; Qty" if is_opt_s else "ITM-1 Strike &amp; Qty"
+        sl_box_lbl = "Option Premium SL" if is_opt_s else "Anti-Wick Stop-Loss"
 
         pillar_body_html, verdict_pill = _ten_pillar_block(r)
 
@@ -4132,12 +4551,16 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             f"style='width:100%;margin-top:10px;background-color:{card_bg};border:1px solid {card_brd};border-radius:10px;"
             f"border-collapse:separate;page-break-inside:avoid;break-inside:avoid;'>"
             f"<tr><td style='padding:11px 12px;'>"
-            # 1) CARD HEADER (Left: Symbol/Sector/RVOL/Dir/ORB | Right: Status + 10-Pillar Verdict)
+            # Rank / Dual-List Strip
+            f"<div style='font-size:10.5px;color:#e2e8f0;margin-bottom:6px;padding-bottom:5px;border-bottom:1px solid #1e293b;line-height:1.4;'>"
+            f"{primary_metric}{both_badge}"
+            f"</div>"
+            # 1) CARD HEADER
             f"<table width='100%' cellpadding='0' cellspacing='0' border='0' style='width:100%;border-collapse:collapse;'>"
             f"<tr>"
             f"<td class='s7-stack' width='58%' valign='top' align='left' style='vertical-align:top;padding:0 6px 6px 0;'>"
             f"<div style='line-height:1.35;'>"
-            f"<span class='s7-gold' style='font-weight:800;color:#fbbf24;font-size:15.5px;letter-spacing:0.2px;'>{html_lib.escape(r['symbol'])}</span>&nbsp;"
+            f"<span class='s7-gold' style='font-weight:800;color:#fbbf24;font-size:15px;letter-spacing:0.2px;'>{html_lib.escape(r['symbol'])}</span>&nbsp;"
             f"<span class='s7-sec' style='display:inline-block;padding:1px 5px;border-radius:3px;background-color:#1e293b;color:#cbd5e1;font-size:9px;font-weight:700;border:1px solid #334155;vertical-align:middle;'>{sec_lbl}</span>&nbsp;"
             f"<span class='s7-dir-pill' style='display:inline-block;padding:1px 6px;border-radius:3px;background-color:{dir_bg};color:{dir_c};font-size:9.5px;font-weight:800;border:1px solid {dir_c};vertical-align:middle;'>{html_lib.escape(r['action_label'])}</span>"
             f"</div>"
@@ -4153,13 +4576,13 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             f"{verdict_pill}"
             f"</td>"
             f"</tr></table>"
-            # 2) 2x2 FLUID EXECUTION GRID (fits 360px mobile AND 820px desktop cleanly with zero overflow!)
+            # 2) 2x2 FLUID EXECUTION GRID
             f"<table width='100%' cellpadding='0' cellspacing='4' border='0' "
             f"style='width:100%;border-collapse:separate;border-spacing:4px;table-layout:fixed;margin-top:4px;'>"
             f"<tr>"
             f"<td width='50%' valign='top' bgcolor='{cell_bg}' class='s7-cell' "
             f"style='width:50%;background-color:{cell_bg};border:1px solid {cell_brd};border-radius:6px;padding:7px 8px;vertical-align:top;word-wrap:break-word;overflow-wrap:break-word;'>"
-            f"<div style='font-size:8.8px;color:#94a3b8;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;'>ITM-1 Strike &amp; Qty</div>"
+            f"<div style='font-size:8.8px;color:#94a3b8;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;'>{strike_box_lbl}</div>"
             f"<div class='s7-strong' style='font-size:11.5px;font-weight:700;color:#f8fafc;margin-top:2px;line-height:1.25;'>{html_lib.escape(stk_name)}</div>"
             f"<div style='font-size:9.8px;color:#cbd5e1;font-weight:600;margin-top:1px;line-height:1.25;'>{html_lib.escape(meta_strike)}</div>"
             f"{oq_line}{spread_hint}"
@@ -4179,7 +4602,7 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             f"<tr>"
             f"<td width='50%' valign='top' bgcolor='{cell_bg}' class='s7-cell' "
             f"style='width:50%;background-color:{cell_bg};border:1px solid {cell_brd};border-radius:6px;padding:7px 8px;vertical-align:top;word-wrap:break-word;overflow-wrap:break-word;'>"
-            f"<div style='font-size:8.8px;color:#94a3b8;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;'>Anti-Wick Stop-Loss</div>"
+            f"<div style='font-size:8.8px;color:#94a3b8;font-weight:700;text-transform:uppercase;letter-spacing:0.4px;'>{sl_box_lbl}</div>"
             f"<div style='margin-top:2px;line-height:1.3;'>"
             f"<b style='color:{'#f87171' if r.get('sl_breached_pending') else sl_c};font-size:12.5px;'>{r['spot_sl']:.2f}</b> "
             f"<span style='font-size:9.8px;color:#cbd5e1;font-weight:600;'>({'BREACHED' if r.get('sl_breached_pending') else html_lib.escape(r['sl_stage'])})</span>"
@@ -4201,7 +4624,7 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             f"</td></tr></table>"
         )
 
-    def _render_tier(title: str, subtitle: str, rows, accent: str, empty_msg: str, highlight_border: str = "#334155"):
+    def _render_ranked_section(title: str, subtitle: str, rows, sort_kind: str, accent: str, empty_msg: str, highlight_border: str = "#334155"):
         if not rows:
             return (
                 f"<table width='100%' cellpadding='0' cellspacing='0' border='0' bgcolor='#0f172a' "
@@ -4211,7 +4634,7 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
                 f"<div style='font-size:10.5px;color:#94a3b8;margin-top:4px;line-height:1.35;'>{html_lib.escape(empty_msg)}</div>"
                 f"</td></tr></table>"
             )
-        cards_html = "".join(_render_stock_card(r) for r in rows)
+        cards_html = "".join(_render_stock_card(r, idx_i, sort_kind) for idx_i, r in enumerate(rows, 1))
         return (
             f"<div style='margin-top:16px;'>"
             f"<table width='100%' cellpadding='0' cellspacing='0' border='0' style='width:100%;border-collapse:collapse;'>"
@@ -4247,7 +4670,98 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             f"</div></td></tr></table>"
         )
 
-    # Head-to-Head Model Comparison (mobile-friendly compact fluid table)
+    # Expiry & ±5 Strike Window Banner (shown in INDEX_OPTIONS or whenever custom --expiry is passed)
+    expiry_bar = ""
+    if isinstance(expiry_meta, dict) and (is_idx_mode or str(expiry_meta.get("choice") or "current").lower() not in ("", "current", "near", "0")):
+        sw = int(expiry_meta.get("strike_steps") or DEFAULT_INDEX_STRIKE_WINDOW)
+        exp_sum = html_lib.escape(str(expiry_meta.get("summary") or expiry_meta.get("choice") or "current"))
+        avail_exps = ", ".join((expiry_meta.get("available_expiries") or [])[:6]) or "--"
+        st_eval = int(expiry_meta.get("strikes_evaluated") or len(valid_strikes))
+        strike_win_html = (
+            f" &nbsp;|&nbsp; Strike Window: <b style='color:#fbbf24;'>Strictly ±{sw} Strikes</b> around Index Spot ({st_eval} strikes evaluated)"
+            if is_idx_mode else ""
+        )
+        expiry_bar = (
+            f"<table width='100%' cellpadding='0' cellspacing='0' border='0' bgcolor='#0c1b2e' class='s7-subcard' "
+            f"style='width:100%;margin-top:8px;background-color:#0c1b2e;border:1px solid #0284c7;border-radius:6px;border-collapse:separate;'>"
+            f"<tr><td style='padding:8px 11px;font-size:10.5px;color:#e0f2fe;line-height:1.45;word-wrap:break-word;overflow-wrap:break-word;'>"
+            f"<b style='color:#38bdf8;'>EXPIRY SELECTION:</b> <b>{exp_sum}</b>"
+            f"{strike_win_html}<br/>"
+            f"<span style='font-size:9.8px;color:#93c5fd;'>Upcoming Expiries: {html_lib.escape(avail_exps)} · Use <code>--expiry current|next|next2|monthly|YYYY-MM-DD</code></span>"
+            f"</td></tr></table>"
+        )
+
+    # Underlying Index Overview Table (for INDEX_OPTIONS mode)
+    idx_overview_html = ""
+    if is_idx_mode and valid_sel:
+        idx_trs = []
+        for r in valid_sel:
+            p10_ok = int(r.get("pillars_good_10") or 0)
+            p10_tot = int(r.get("pillar_total_50") or 0)
+            chg_c = "#34d399" if float(r.get("day_chg_pct") or 0) >= 0 else "#f87171"
+            idx_trs.append(
+                f"<tr style='border-bottom:1px solid #1e293b;'>"
+                f"<td style='padding:7px 6px;font-weight:800;color:#fbbf24;'>{html_lib.escape(r['symbol'])}</td>"
+                f"<td style='padding:7px 4px;text-align:right;font-weight:700;color:#f8fafc;white-space:nowrap;'>{r['ltp']:.1f}</td>"
+                f"<td style='padding:7px 4px;text-align:right;font-weight:700;color:{chg_c};white-space:nowrap;'>{r['day_chg_pct']:+.2f}%</td>"
+                f"<td style='padding:7px 4px;text-align:center;color:#cbd5e1;white-space:nowrap;'>{html_lib.escape(r['action_label'])}</td>"
+                f"<td style='padding:7px 6px;text-align:right;font-weight:700;color:#7dd3fc;white-space:nowrap;'>{p10_ok}/10 ({p10_tot}/50)</td>"
+                f"</tr>"
+            )
+        idx_overview_html = (
+            f"<div style='margin-top:14px;border:1px solid #334155;border-radius:8px;overflow:hidden;'>"
+            f"<div style='background-color:#111827;padding:8px 10px;font-size:11.5px;font-weight:800;color:#38bdf8;'>UNDERLYING INDEX SPOT OVERVIEW ({len(valid_sel)})</div>"
+            f"<table width='100%' cellpadding='0' cellspacing='0' border='0' bgcolor='#0f172a' class='s7-tbl' style='width:100%;border-collapse:collapse;font-size:10.5px;background-color:#0f172a;color:#e2e8f0;'>"
+            f"<thead><tr bgcolor='#111827' style='background-color:#111827;color:#cbd5e1;font-size:9.2px;text-transform:uppercase;border-bottom:1px solid #334155;'>"
+            f"<th style='padding:6px;text-align:left;'>Index</th><th style='padding:6px 4px;text-align:right;'>Spot</th>"
+            f"<th style='padding:6px 4px;text-align:right;'>Day %</th><th style='padding:6px 4px;text-align:center;'>Bias</th>"
+            f"<th style='padding:6px;text-align:right;'>10-Pillar</th></tr></thead>"
+            f"<tbody>{''.join(idx_trs)}</tbody></table></div>"
+        )
+
+    # ★ PASSED BOTH TOP-5 LISTS Executive Callout Banner
+    entity_plural = "INDEX OPTION STRIKES (±5 OF SPOT)" if use_strike_lists else "STOCKS"
+    if dual["both_rows"]:
+        both_rows_html = []
+        for br in dual["both_rows"]:
+            buid = _row_uid(br)
+            bp_ok = int(br.get("pillars_good_10") or 0)
+            bp_tot = int(br.get("pillar_total_50") or 0)
+            br_p = dual["rank_pillars"].get(buid, "-")
+            br_s = dual["rank_score"].get(buid, "-")
+            b_tag = f" · {_fmt_offset_tag(br)}" if br.get("is_option_strike") else f" · {br.get('sector', '')}"
+            both_rows_html.append(
+                f"<div style='margin-top:5px;padding:6px 8px;background-color:#062318;border:1px solid #16a34a;border-radius:6px;font-size:10.8px;line-height:1.35;'>"
+                f"<b class='s7-gold' style='color:#fbbf24;'>★ {html_lib.escape(br['symbol'])}</b> "
+                f"<span style='color:#86efac;font-weight:700;'>{html_lib.escape(br['action_label'])}</span>"
+                f"<span style='color:#94a3b8;font-size:9.8px;'>{html_lib.escape(b_tag)}</span><br/>"
+                f"<span style='color:#e2e8f0;'>List 1 (Pillars): <b>#{br_p} ({bp_ok}/10)</b> &nbsp;·&nbsp; "
+                f"List 2 (Score): <b>#{br_s} ({bp_tot}/50)</b> &nbsp;·&nbsp; Status: <b>{html_lib.escape(br['status'])}</b></span>"
+                f"</div>"
+            )
+        both_banner = (
+            f"<table width='100%' cellpadding='0' cellspacing='0' border='0' bgcolor='#071a14' class='s7-card' "
+            f"style='width:100%;margin-top:14px;background-color:#071a14;border:1px solid #f59e0b;border-radius:10px;border-collapse:separate;'>"
+            f"<tr><td style='padding:11px 13px;'>"
+            f"<div class='s7-gold' style='font-size:12.8px;font-weight:800;color:#fbbf24;line-height:1.3;'>"
+            f"★ {entity_plural} PASSING BOTH TOP-{k} LISTS ({len(dual['both_rows'])})"
+            f"</div>"
+            f"<div style='font-size:10.2px;color:#a7f3d0;margin-top:2px;line-height:1.35;'>"
+            f"Qualified in Top {k} by Pillars Cleared (/10) AND Top {k} by Total Score (/50) simultaneously"
+            f"</div>"
+            f"{''.join(both_rows_html)}"
+            f"</td></tr></table>"
+        )
+    else:
+        both_banner = (
+            f"<table width='100%' cellpadding='0' cellspacing='0' border='0' bgcolor='#0f172a' class='s7-card' "
+            f"style='width:100%;margin-top:14px;background-color:#0f172a;border:1px solid #334155;border-radius:8px;border-collapse:separate;'>"
+            f"<tr><td style='padding:10px 12px;font-size:10.8px;color:#94a3b8;'>"
+            f"<b style='color:#fbbf24;'>★ {entity_plural} PASSING BOTH TOP-{k} LISTS (0)</b> — Inspect List 1 &amp; List 2 below."
+            f"</td></tr></table>"
+        )
+
+    # Head-to-Head Model Comparison
     cmp_block = ""
     if isinstance(compare_res, dict) and compare_res.get("rows"):
         win_strat = (compare_res.get("winner") or {}).get("strategy")
@@ -4281,34 +4795,19 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
         else ""
     )
 
-    tier1_empty = (
-        "0 active or in-trend trades at this snapshot — setups are waiting for breakout or VWAP pullback confirmation."
-        if (act_cnt + trd_cnt) == 0
-        else "All active & in-trend positions qualified as ★ Elite 10/10 above."
+    list1_html = _render_ranked_section(
+        f"LIST 1 — TOP {k} {entity_plural} BY PILLARS CLEARED (OUT OF 10)",
+        f"Sorted strictly by count of Pillars passing ≥ {min_pillar_score}/5 (10/10 → 9/10 → ...), tie-broken by Total Score /50",
+        dual["by_pillars"], "pillars", "#fbbf24",
+        "No qualifying setups in this snapshot for List 1.",
+        highlight_border="#10b981",
     )
-    tiers_html = (
-        _render_tier(
-            f"★ ELITE TIER 0 — GOOD ACROSS ALL 10 PILLARS (10/10 · EVERY PILLAR ≥ {min_pillar_score}/5)",
-            "Passed all 10 global frameworks simultaneously including Pillar 10 Stealth Accumulation & Early Ignition",
-            tier_all10, "#fbbf24",
-            f"0 stocks cleared all 10 pillars (≥ {min_pillar_score}/5 each) at this snapshot — inspect Tier 1 & Tier 2 below for broken solutions.",
-            highlight_border="#10b981",
-        )
-        + _render_tier(
-            "TIER 1 — OTHER ACTIVE & IN-TREND POSITIONS (PARTIAL PILLARS < 10/10)",
-            "Open setups with 1+ weak pillar (≤3/5) · Inspect broken solutions before allocating size",
-            tier_live, "#34d399", tier1_empty
-        )
-        + _render_tier(
-            "TIER 2 — FORMING WATCHLIST & PENDING TRIGGERS",
-            "Coiled ORBs, Extended Drives waiting for VWAP Flag Pullback, & Session Surges",
-            tier_watch, "#60a5fa", "No pending watchlist setups currently forming."
-        )
-        + _render_tier(
-            "TIER 3 — CLOSED & EXPIRED LEDGER (FROZEN AT ACTUAL EXIT TIME)",
-            "10-Pillar audit locked at exact exit bar with full MAE/MFE excursion telemetry",
-            tier_closed, "#cbd5e1", "No closed or expired setups yet."
-        )
+    list2_html = _render_ranked_section(
+        f"LIST 2 — TOP {k} {entity_plural} BY TOTAL SCORE (OUT OF 50)",
+        "Sorted strictly by total points out of 50 (50/50 → 49/50 → ...), tie-broken by Pillars Cleared /10",
+        dual["by_score"], "score", "#38bdf8",
+        "No qualifying setups in this snapshot for List 2.",
+        highlight_border="#0284c7",
     )
 
     return f"""<!DOCTYPE html>
@@ -4317,7 +4816,7 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width,initial-scale=1.0"/>
 <meta name="x-apple-disable-message-reformatting"/>
-<title>System 7 v3 — 10-Pillar × 5-Solution (50-Pt) Global Engine ({html_lib.escape(mode)})</title>
+<title>System 7 v3 — 10-Pillar Dual Top-{k} Engine ({html_lib.escape(mode)})</title>
 <style>
   * {{ box-sizing: border-box; }}
   body {{ margin:0; padding:0; -webkit-text-size-adjust:100%; -ms-text-size-adjust:100%; }}
@@ -4350,32 +4849,34 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
 </head>
 <body bgcolor="#0b111b" style="margin:0;padding:0;background-color:#0b111b;color:#e2e8f0;font-family:Inter,system-ui,-apple-system,Segoe UI,Arial,sans-serif;">
   <div class="s7-wrap" style="max-width:820px;width:100%;box-sizing:border-box;margin:0 auto;padding:10px;">
-    <table width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#111827" class="s7-card" style="width:100%;background-color:#111827;border:1px solid #10b981;border-radius:10px;border-collapse:separate;">
+    <table width="100%" cellpadding="0" cellspacing="0" border='0' bgcolor="#111827" class="s7-card" style="width:100%;background-color:#111827;border:1px solid #10b981;border-radius:10px;border-collapse:separate;">
       <tr><td style="padding:13px 14px;">
         <table width="100%" cellpadding="0" cellspacing="0" border="0" style="width:100%;border-collapse:collapse;">
           <tr>
             <td class="s7-stack" align="left" style="vertical-align:middle;padding-right:10px;">
-              <div class="s7-gold s7-title" style="font-size:15px;font-weight:800;color:#fbbf24;line-height:1.3;">★ SYSTEM 7 v3 [{html_lib.escape(strategy.upper())}] — 10-PILLAR × 5-SOLUTION (50-PT) ENGINE [{html_lib.escape(mode)}]</div>
+              <div class="s7-gold s7-title" style="font-size:15px;font-weight:800;color:#fbbf24;line-height:1.3;">★ SYSTEM 7 v3 [{html_lib.escape(strategy.upper())}] — 10-PILLAR DUAL TOP-{k} ENGINE [{html_lib.escape(mode)}]</div>
             </td>
             <td class="s7-stack s7-hdr-badge-td" align="right" style="vertical-align:middle;white-space:nowrap;">
               <span class="s7-badge" style="display:inline-block;padding:4px 10px;border-radius:6px;background-color:#064e3b;border:1px solid #10b981;color:#fbbf24;font-weight:700;font-size:11px;white-space:nowrap;">
-                ★ ALL-10-PILLARS GOOD: {all10_cnt} / {len(valid_sel)}
+                ★ BOTH LISTS: {both_cnt} · 10/10: {all10_cnt}
               </span>
             </td>
           </tr>
         </table>
         <div style="font-size:11.2px;color:#cbd5e1;margin-top:7px;line-height:1.5;">
-          Snapshot: <b class="s7-strong" style="color:#f8fafc;">{html_lib.escape(snap_label)}</b> · Scanned: <b class="s7-strong" style="color:#f8fafc;">{total_scanned}</b> NSE scrips<br/>
+          Snapshot: <b class="s7-strong" style="color:#f8fafc;">{html_lib.escape(snap_label)}</b> · Scanned: <b class="s7-strong" style="color:#f8fafc;">{total_scanned}</b> NSE symbols<br/>
           Active: <b style="color:#34d399;">{act_cnt}</b> · In-Trend: <b style="color:#38bdf8;">{trd_cnt}</b> ·
           Watchlist: <b style="color:#60a5fa;">{pnd_cnt}</b> · Profit/Time Exits: <b style="color:#34d399;">{win_cnt}</b> ·
           SL Hit: <b style="color:#f87171;">{sl_cnt}</b>
         </div>
         {regime_bar}
+        {expiry_bar}
         <table width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#0b111b" class="s7-subcard" style="width:100%;margin-top:8px;background-color:#0b111b;border:1px solid #1e293b;border-radius:6px;border-collapse:separate;">
           <tr><td style="padding:8px 10px;font-size:10px;color:#cbd5e1;line-height:1.5;">
-            <b class="s7-gold" style="color:#fbbf24;">5-MINUS-BROKEN SCORING RULE:</b>
-            Each Pillar has 5 Global Solutions (<b>5/5</b> = 0 broken · <b style="color:#fbbf24;">4/5</b> = 1 broken, still GOOD · <b style="color:#f87171;">≤3/5</b> = Weak).
-            Stocks scoring <b>≥ {min_pillar_score}/5 on ALL 10 PILLARS</b> earn <b>★ ELITE 10/10</b>.<br/>
+            <b class="s7-gold" style="color:#fbbf24;">DUAL TOP-{k} RANKING:</b>
+            <b>List 1</b> ranks Top {k} strictly by <b>Pillars Cleared (out of 10, ≥ {min_pillar_score}/5)</b> ·
+            <b>List 2</b> ranks Top {k} strictly by <b>Total Score (out of 50)</b> ·
+            Items qualifying in both earn <b style="color:#fbbf24;">★ BOTH LISTS</b>.<br/>
             <b>P1</b> Open Noise · <b>P2</b> Post-10AM · <b>P3</b> Trap/Flip · <b>P4</b> Entry Timing · <b>P5</b> Option Fit ·
             <b>P6</b> Regime/Sector · <b>P7</b> SL/3-Stage · <b>P8</b> Portfolio/Heat · <b>P9</b> Anti-Overfit · <b style="color:#34d399;">P10</b> Stealth Coil/Ignition
           </td></tr>
@@ -4384,7 +4885,10 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
     </table>
     {cmp_block}
     {bt_bar}
-    {tiers_html}
+    {idx_overview_html}
+    {both_banner}
+    {list1_html}
+    {list2_html}
   </div>
 </body>
 </html>"""
@@ -4392,9 +4896,14 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
 
 def send_rvol_email(selected, total_scanned: int, mode: str, snap_label: str, orb_min: int,
                     exit_style: str, html_doc: str, always_send: bool = False,
-                    strategy: str = DEFAULT_STRATEGY, regime_ctx=None) -> bool:
+                    strategy: str = DEFAULT_STRATEGY, regime_ctx=None,
+                    top_list_n: int = DEFAULT_TOP_LIST_N, strike_rows=None, expiry_meta=None) -> bool:
     valid_sel = [r for r in (selected or []) if isinstance(r, dict) and r.get("status")]
-    act_or_pnd = [r for r in valid_sel if r["status"] in ("ACTIVE", "PENDING", "IN_TREND", "TIME_VWAP_EXIT")]
+    valid_strikes = [r for r in (strike_rows or []) if isinstance(r, dict) and r.get("status")]
+    k = max(1, int(top_list_n or DEFAULT_TOP_LIST_N))
+    primary_pool = valid_strikes if (mode == "INDEX_OPTIONS" and valid_strikes) else valid_sel
+    dual = build_dual_top5_lists(primary_pool, top_k=k)
+    act_or_pnd = [r for r in primary_pool if r["status"] in ("ACTIVE", "PENDING", "IN_TREND", "TIME_VWAP_EXIT")]
     if (not always_send) and not act_or_pnd:
         print("[System 7 Email] Skipped: 0 active/pending setups.")
         return False
@@ -4406,30 +4915,51 @@ def send_rvol_email(selected, total_scanned: int, mode: str, snap_label: str, or
         return False
 
     rcpts = [x.strip() for x in re.split(r"[,;]+", rcpt_raw) if x.strip()]
-    all10_n = sum(1 for r in valid_sel if r.get("all_10_pillars_good", r.get("all_9_pillars_good")))
-    act_n = sum(1 for r in valid_sel if r["status"] == "ACTIVE")
-    trd_n = sum(1 for r in valid_sel if r["status"] == "IN_TREND")
-    pnd_n = sum(1 for r in valid_sel if r["status"] == "PENDING")
+    all10_n = sum(1 for r in primary_pool if r.get("all_10_pillars_good", r.get("all_9_pillars_good")))
+    both_n = len(dual["both_rows"])
+    act_n = sum(1 for r in primary_pool if r["status"] == "ACTIVE")
+    trd_n = sum(1 for r in primary_pool if r["status"] == "IN_TREND")
+    pnd_n = sum(1 for r in primary_pool if r["status"] == "PENDING")
     reg_s = (regime_ctx or {}).get("regime_bias", "LIVE")
+    exp_tag = f" | Exp:{expiry_meta['summary']}" if (isinstance(expiry_meta, dict) and expiry_meta.get("summary") and mode == "INDEX_OPTIONS") else ""
     msg = EmailMessage()
     msg["Subject"] = (
-        f"[System7 v3 {strategy.upper()} {mode}] [{snap_label}] ★ {all10_n} All-10-Good | {reg_s} | {act_n} Act · {trd_n} Trd · {pnd_n} Watch"
+        f"[System7 v3 {strategy.upper()} {mode}] [{snap_label}] ★ {both_n} Both-Lists · {all10_n} All-10{exp_tag} | {reg_s} | {act_n} Act · {trd_n} Trd · {pnd_n} Watch"
     )
     msg["From"] = sender
     msg["To"] = ", ".join(rcpts)
     lines = [
-        f"System 7 v3 [{strategy.upper()}] 10-Pillar × 5-Solution (50-Pt) Engine [{mode}] @ {snap_label} | Regime: {reg_s}",
-        f"ALL-10-PILLARS GOOD={all10_n} | Active={act_n} | In-Trend={trd_n} | Watchlist={pnd_n}",
-        "",
+        f"System 7 v3 [{strategy.upper()}] 10-Pillar Dual Top-{k} Engine [{mode}] @ {snap_label} | Regime: {reg_s}",
+        f"PASSED BOTH TOP-{k} LISTS={both_n} | ALL-10-GOOD={all10_n} | Active={act_n} | In-Trend={trd_n} | Watchlist={pnd_n}",
     ]
-    for r in valid_sel:
-        stk = r["strike_info"]["contract"] if r.get("strike_info") else "CASH"
-        star = "★ " if r.get("all_10_pillars_good", r.get("all_9_pillars_good")) else ""
-        lines.append(
-            f"- {star}{r['symbol']} [{r.get('sector', '')}] ({r['rvol']:.1f}x) {r['action_label']} [{r.get('playbook')}] | "
-            f"10P: {r.get('pillar_total_50', 0)}/50 ({r.get('pillars_good_10', 0)}/10) [{r.get('pillar_compact', '')}] | "
-            f"[{r['status']}] {stk} | Ent {r['entry_px']:.2f} | LTP {r['ltp']:.2f} ({r['move_r']:+.2f}R) | SL {r['spot_sl']:.2f}"
-        )
+    if isinstance(expiry_meta, dict) and expiry_meta.get("summary"):
+        lines.append(f"Expiry Selection: {expiry_meta['summary']} | Strike Window: Strictly ±{int(expiry_meta.get('strike_steps') or DEFAULT_INDEX_STRIKE_WINDOW)}")
+    if dual["both_rows"]:
+        lines.append("")
+        lines.append(f"★ PASSED BOTH TOP-{k} LISTS:")
+        for br in dual["both_rows"]:
+            buid = _row_uid(br)
+            lines.append(
+                f"  ★ {br['symbol']} {br['action_label']} | Pillars #{dual['rank_pillars'].get(buid)} ({br.get('pillars_good_10', 0)}/10) "
+                f"| Score #{dual['rank_score'].get(buid)} ({br.get('pillar_total_50', 0)}/50) | [{br['status']}]"
+            )
+
+    def _append_plain_list(title: str, rows_l):
+        lines.append("")
+        lines.append(title)
+        for idx_i, r in enumerate(rows_l, 1):
+            uid = _row_uid(r)
+            stk = r["strike_info"]["contract"] if r.get("strike_info") else "CASH"
+            b_flag = "★BOTH " if uid in dual["both_keys"] else ""
+            lines.append(
+                f"  #{idx_i} {b_flag}{r['symbol']} ({r['rvol']:.1f}x) {r['action_label']} | "
+                f"Pillars {r.get('pillars_good_10', 0)}/10 · Score {r.get('pillar_total_50', 0)}/50 | "
+                f"[{r['status']}] {stk} | Ent {r['entry_px']:.2f} | LTP {r['ltp']:.2f} | SL {r['spot_sl']:.2f}"
+            )
+
+    _append_plain_list(f"LIST 1 — TOP {k} BY PILLARS CLEARED (OUT OF 10):", dual["by_pillars"])
+    _append_plain_list(f"LIST 2 — TOP {k} BY TOTAL SCORE (OUT OF 50):", dual["by_score"])
+
     msg.set_content("\n".join(lines))
     msg.add_alternative(html_doc, subtype="html")
     msg.add_attachment(
@@ -4465,7 +4995,8 @@ def _fetch_symbol_bundle(target, from_1m: date, to_d: date, include_intraday: bo
         target["instrument_key"], "1minute", from_1m, to_d,
         include_intraday=include_intraday, cutoff_dt=cutoff_dt,
     )
-    if len(b1m) < 20:
+    min_bars = 15 if target.get("is_option_strike") else 20
+    if len(b1m) < min_bars:
         return None
     from_d_daily = from_1m - timedelta(days=45)  # >= 25 trading days for Korea 20d Noise Ratio & ATR14
     bdaily = fetch_upstox_candles(
@@ -4485,6 +5016,10 @@ def run_live_scan(args):
     min_p_score = int(getattr(args, "min_pillar_score", DEFAULT_MIN_PILLAR_SCORE))
     only_all_9 = bool(getattr(args, "only_all_9", False))
     friction_pct = float(getattr(args, "friction_pct", DEFAULT_FRICTION_PCT))
+    top_list_n = max(1, int(getattr(args, "top_list_n", DEFAULT_TOP_LIST_N) or DEFAULT_TOP_LIST_N))
+    expiry_choice = str(getattr(args, "expiry", DEFAULT_EXPIRY_CHOICE) or DEFAULT_EXPIRY_CHOICE).strip()
+    strike_steps = max(1, min(DEFAULT_INDEX_STRIKE_WINDOW, int(getattr(args, "strike_steps", DEFAULT_INDEX_STRIKE_WINDOW) or DEFAULT_INDEX_STRIKE_WINDOW)))
+    idx_filter_raw = str(getattr(args, "index_symbol", "") or "").strip().upper()
 
     now_ist = datetime.now(IST)
     if (not args.date) and (not args.time) and (not getattr(args, "allow_before_10", False)):
@@ -4505,6 +5040,11 @@ def run_live_scan(args):
 
     univ = load_nse_universe(ref_date=target_d)
     targets = univ["indices"] if args.mode == "INDEX_OPTIONS" else univ["stocks"]
+    if args.mode == "INDEX_OPTIONS" and idx_filter_raw:
+        want_syms = {s.strip() for s in re.split(r"[,;]+", idx_filter_raw) if s.strip()}
+        filtered = [t for t in targets if str(t.get("symbol") or "").upper() in want_syms]
+        if filtered:
+            targets = filtered
     if args.max_stocks > 0:
         targets = targets[:args.max_stocks]
 
@@ -4548,6 +5088,7 @@ def run_live_scan(args):
                     strategy=args.strategy, time_stop_min=args.time_stop_min,
                     allow_trap_reversal=args.allow_trap_reversal,
                     min_pillar_score=min_p_score, friction_pct=friction_pct,
+                    expiry_choice=expiry_choice,
                 )
                 if ev:
                     results.append(ev)
@@ -4556,7 +5097,7 @@ def run_live_scan(args):
             except Exception:
                 continue
 
-    # Compute live 218-Stock F&O Breadth, Rupee-Vol Breadth, Dispersion σ_XS & Sector Pack Ranking!
+    # Compute live F&O Breadth, Rupee-Vol Breadth, Dispersion σ_XS & Sector Pack Ranking!
     regime_ctx = compute_market_regime(results, nifty_ctx, used_sess_ref)
     print(
         f"[System 7 v3] Scanned {len(results)}/{len(targets)} symbols in {time.time() - t0:.1f}s | "
@@ -4564,17 +5105,27 @@ def run_live_scan(args):
         flush=True,
     )
 
-    # First pass selects a slightly wider shortlist so live OI/Spread enrichment can finalize true 9-pillar winners!
-    pre_pool_n = max(args.top_n, 12) if args.strategy != "classic" else args.top_n
+    # First pass selects a wide pool covering BOTH Top-5 lists (by Pillars /10 AND by Score /50) for live enrichment!
+    pre_pool_n = max(args.top_n, top_list_n * 3, 15) if args.strategy != "classic" else args.top_n
     selected = select_top_stocks_in_play(
         results, top_n=pre_pool_n, rvol_mode=args.rvol_mode, strategy=args.strategy,
         regime_ctx=regime_ctx, min_pillar_score=min_p_score, only_all_9=False,
     )
+    if args.strategy != "classic":
+        qual_all = [r for r in results if r and r.get("qualified")]
+        pre_dual = build_dual_top5_lists(qual_all, top_k=top_list_n * 2)
+        seen_pre = {_row_uid(r) for r in selected}
+        for cand in pre_dual["combined_unique"]:
+            uid = _row_uid(cand)
+            if uid not in seen_pre and len(selected) < max(20, pre_pool_n):
+                seen_pre.add(uid)
+                selected.append(cand)
 
-    # Enrich shortlist with LIVE Upstox Option Chain OI + Futures OI + Live Option Spread BEFORE final 9-Pillar scoring!
+    is_live_now = inc_intra and (target_d == now_ist.date()) and (not args.time)
+    idx_deriv_by_sym = {}
+
+    # Enrich shortlist with LIVE Upstox Option Chain OI + Futures OI + Live Option Spread BEFORE final 10-Pillar scoring!
     if selected:
-        is_live_now = inc_intra and (target_d == now_ist.date()) and (not args.time)
-
         def _enrich_one(row):
             sym = row["symbol"]
             tup = bundle_by_sym.get(sym)
@@ -4582,6 +5133,8 @@ def run_live_scan(args):
                 return row
             b1m, dctx, tmeta, use_sess = tup
             deriv = fetch_live_derivatives_context(tmeta, float(row.get("ltp") or 0.0)) if is_live_now else None
+            if deriv and args.mode == "INDEX_OPTIONS":
+                idx_deriv_by_sym[sym] = deriv
             oq = None
             if is_live_now and row.get("strike_info") and row["strike_info"].get("opt_key"):
                 oq = fetch_live_option_quote(row["strike_info"]["opt_key"])
@@ -4597,6 +5150,7 @@ def run_live_scan(args):
                 strategy=args.strategy, time_stop_min=args.time_stop_min,
                 allow_trap_reversal=args.allow_trap_reversal,
                 min_pillar_score=min_p_score, friction_pct=friction_pct,
+                expiry_choice=expiry_choice,
             )
             out_row = updated or row
             if oq and not out_row.get("opt_quote"):
@@ -4606,30 +5160,169 @@ def run_live_scan(args):
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(selected))) as ex_d:
             selected = list(ex_d.map(_enrich_one, selected))
 
-        # Final Cross-Sectional Portfolio Pass (Pillar 8 + exact All-9-Pillars ranking & optional --only-all-9 filter)
+        # Final Cross-Sectional Portfolio Pass (Pillar 8 + exact All-10-Pillars ranking & optional --only-all-10 filter)
         if args.strategy != "classic":
             selected = apply_portfolio_pillar8_and_rank(
                 selected, regime_ctx=regime_ctx, min_pillar_score=min_p_score,
             )
             if only_all_9:
-                selected = [r for r in selected if r.get("all_9_pillars_good")]
-        selected = selected[:args.top_n]
+                selected = [r for r in selected if r.get("all_10_pillars_good", r.get("all_9_pillars_good"))]
+        keep_n = max(args.top_n, top_list_n * 2)
+        selected = selected[:keep_n]
+
+    # ------------------------------------------------------------------
+    # INDEX_OPTIONS: Scan strictly ±5 Strikes Up/Down from Index Spot
+    # for the user-selected --expiry, then rank in BOTH Top-5 Lists!
+    # ------------------------------------------------------------------
+    strike_rows = []
+    expiry_meta = None
+    if args.mode == "INDEX_OPTIONS":
+        strike_targets = []
+        exp_summaries = []
+        all_avail_exps = []
+        idx_candidates = selected if selected else [r for r in results if r and float(r.get("ltp") or 0.0) > 0.0]
+        target_by_sym = {t["symbol"]: t for t in targets}
+        for ir in idx_candidates:
+            isym = ir.get("symbol")
+            tmeta = target_by_sym.get(isym)
+            spot_v = float(ir.get("ltp") or 0.0)
+            if not tmeta or spot_v <= 0.0:
+                continue
+            s_targs, e_info = build_index_option_strike_targets(
+                tmeta, spot_px=spot_v, expiry_choice=expiry_choice,
+                max_steps=strike_steps, ref_sess=used_sess_ref,
+                underlying_atr_pct=float(ir.get("daily_atr_pct") or 0.0),
+            )
+            if e_info:
+                exp_summaries.append(f"{isym}: {e_info['expiry_label']} ({e_info['dte']}d DTE)")
+                for ae in (e_info.get("all_expiries") or []):
+                    if ae not in all_avail_exps:
+                        all_avail_exps.append(ae)
+            strike_targets.extend(s_targs)
+
+        if strike_targets:
+            print(
+                f"[System 7 v3 | INDEX STRIKES] Evaluating {len(strike_targets)} option strikes "
+                f"(strictly ±{strike_steps} steps from Index Spot | --expiry {expiry_choice})...",
+                flush=True,
+            )
+            strike_bundles = {}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.workers, max(1, len(strike_targets)))) as ex_s:
+                futs_s = [ex_s.submit(_fetch_symbol_bundle, st, from_1m, target_d, inc_intra, cutoff_dt) for st in strike_targets]
+                for fs in concurrent.futures.as_completed(futs_s):
+                    try:
+                        sres = fs.result()
+                        if not sres:
+                            continue
+                        ssym, sb1m, sdctx, smeta = sres
+                        sess_av = sorted({b["sess"] for b in sb1m})
+                        s_use_sess = target_d.strftime("%Y-%m-%d")
+                        if s_use_sess not in sess_av:
+                            s_use_sess = sess_av[-1]
+                        usym = str(smeta.get("underlying_symbol") or "")
+                        sev = evaluate_symbol_session(
+                            ssym, sb1m, s_use_sess, mode="INDEX_OPTIONS", orb_min=args.orb_min,
+                            exit_style=args.exit_style, daily_ctx=sdctx, target_meta=smeta,
+                            capital=args.capital, risk_pct_cap=args.risk_pct,
+                            min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
+                            audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
+                            audit_start_min=audit_start_min, nifty_ctx=nifty_ctx,
+                            deriv_ctx=idx_deriv_by_sym.get(usym), regime_ctx=regime_ctx,
+                            max_reentries=args.max_reentries, rvol_mode=args.rvol_mode,
+                            strategy=args.strategy, time_stop_min=args.time_stop_min,
+                            allow_trap_reversal=args.allow_trap_reversal,
+                            min_pillar_score=min_p_score, friction_pct=friction_pct,
+                            expiry_choice=expiry_choice, option_strike_meta=smeta,
+                        )
+                        if sev and sev.get("qualified"):
+                            strike_rows.append(sev)
+                            strike_bundles[_row_uid(sev)] = (sb1m, sdctx, smeta, s_use_sess)
+                    except Exception:
+                        continue
+
+            # Enrich top strike candidates with LIVE Upstox option bid-ask spread & OI when running live!
+            if strike_rows and is_live_now:
+                pre_s_dual = build_dual_top5_lists(strike_rows, top_k=top_list_n * 2)
+                enrich_uids = {_row_uid(x) for x in pre_s_dual["combined_unique"]}
+
+                def _enrich_strike(srow):
+                    suid = _row_uid(srow)
+                    if suid not in enrich_uids:
+                        return srow
+                    stup = strike_bundles.get(suid)
+                    if not stup:
+                        return srow
+                    sb1m, sdctx, smeta, s_use_sess = stup
+                    okey = str((srow.get("strike_info") or {}).get("opt_key") or smeta.get("instrument_key") or "")
+                    oq = fetch_live_option_quote(okey) if okey else None
+                    if not oq:
+                        return srow
+                    usym = str(smeta.get("underlying_symbol") or "")
+                    upd = evaluate_symbol_session(
+                        srow["symbol"], sb1m, s_use_sess, mode="INDEX_OPTIONS", orb_min=args.orb_min,
+                        exit_style=args.exit_style, daily_ctx=sdctx, target_meta=smeta,
+                        capital=args.capital, risk_pct_cap=args.risk_pct,
+                        min_rvol=args.min_rvol, min_atr_pct=args.min_atr_pct,
+                        audit_action=args.audit_action, audit_fail_limit=args.audit_fail_limit,
+                        audit_start_min=audit_start_min, nifty_ctx=nifty_ctx,
+                        deriv_ctx=idx_deriv_by_sym.get(usym), regime_ctx=regime_ctx,
+                        opt_quote=oq, max_reentries=args.max_reentries, rvol_mode=args.rvol_mode,
+                        strategy=args.strategy, time_stop_min=args.time_stop_min,
+                        allow_trap_reversal=args.allow_trap_reversal,
+                        min_pillar_score=min_p_score, friction_pct=friction_pct,
+                        expiry_choice=expiry_choice, option_strike_meta=smeta,
+                    )
+                    out_s = upd or srow
+                    if oq and not out_s.get("opt_quote"):
+                        out_s["opt_quote"] = oq
+                    return out_s
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, max(1, len(enrich_uids)))) as ex_sq:
+                    strike_rows = list(ex_sq.map(_enrich_strike, strike_rows))
+
+            if strike_rows and args.strategy != "classic":
+                strike_rows = apply_portfolio_pillar8_and_rank(
+                    strike_rows, regime_ctx=regime_ctx, min_pillar_score=min_p_score,
+                )
+                if only_all_9:
+                    strike_rows = [r for r in strike_rows if r.get("all_10_pillars_good", r.get("all_9_pillars_good"))]
+
+        expiry_meta = {
+            "choice": expiry_choice,
+            "summary": " | ".join(exp_summaries) if exp_summaries else expiry_choice,
+            "available_expiries": sorted(all_avail_exps),
+            "strike_steps": strike_steps,
+            "strikes_evaluated": len(strike_rows),
+        }
+    elif expiry_choice.lower() not in ("", "current", "near", "0"):
+        sample_exps = sorted({e for t in targets[:5] for e in (t.get("all_expiries") or [])})
+        expiry_meta = {
+            "choice": expiry_choice,
+            "summary": expiry_choice,
+            "available_expiries": sample_exps,
+            "strike_steps": strike_steps,
+            "strikes_evaluated": 0,
+        }
 
     profs = CLASSIC_SL_PROFILES if args.strategy == "classic" else SL_PROFILES
     ex_style = args.exit_style or profs[args.mode]["default_exit"]
     print_console_report(
         selected, len(results), args.mode, snap_label, args.orb_min, ex_style,
         strategy=args.strategy, regime_ctx=regime_ctx, min_pillar_score=min_p_score,
+        top_list_n=top_list_n, strike_rows=strike_rows, expiry_meta=expiry_meta,
     )
 
     audit_log_path = getattr(args, "audit_log", "")
-    if audit_log_path and selected:
-        if append_audit_ledger(selected, audit_log_path, snap_label, regime_ctx=regime_ctx):
+    ledger_pool = strike_rows if (args.mode == "INDEX_OPTIONS" and strike_rows) else selected
+    if audit_log_path and ledger_pool:
+        dual_led = build_dual_top5_lists(ledger_pool, top_k=top_list_n)
+        if append_audit_ledger(dual_led["combined_unique"], audit_log_path, snap_label, regime_ctx=regime_ctx):
             print(f"[System 7 v3] P9.5 Audit Ledger appended -> {audit_log_path}")
 
     html_doc = build_html_report(
         selected, len(results), args.mode, snap_label, args.orb_min, ex_style,
         strategy=args.strategy, regime_ctx=regime_ctx, min_pillar_score=min_p_score,
+        top_list_n=top_list_n, strike_rows=strike_rows, expiry_meta=expiry_meta,
     )
     out_path = args.html_out or f"System7_v3_{args.strategy}_{args.mode}.html"
     if args.save_html:
@@ -4637,9 +5330,12 @@ def run_live_scan(args):
             fh.write(html_doc)
         print(f"[System 7 v3] HTML report saved -> {out_path}")
     if args.send_email:
-        send_rvol_email(selected, len(results), args.mode, snap_label, args.orb_min, ex_style, html_doc,
-                        always_send=args.email_always_send, strategy=args.strategy, regime_ctx=regime_ctx)
-    return selected
+        send_rvol_email(
+            selected, len(results), args.mode, snap_label, args.orb_min, ex_style, html_doc,
+            always_send=args.email_always_send, strategy=args.strategy, regime_ctx=regime_ctx,
+            top_list_n=top_list_n, strike_rows=strike_rows, expiry_meta=expiry_meta,
+        )
+    return strike_rows if (args.mode == "INDEX_OPTIONS" and strike_rows) else selected
 
 
 def run_backtest(args):
@@ -4650,6 +5346,8 @@ def run_backtest(args):
     min_p_score = int(getattr(args, "min_pillar_score", DEFAULT_MIN_PILLAR_SCORE))
     only_all_9 = bool(getattr(args, "only_all_9", False))
     friction_pct = float(getattr(args, "friction_pct", DEFAULT_FRICTION_PCT))
+    top_list_n = max(1, int(getattr(args, "top_list_n", DEFAULT_TOP_LIST_N) or DEFAULT_TOP_LIST_N))
+    expiry_choice = str(getattr(args, "expiry", DEFAULT_EXPIRY_CHOICE) or DEFAULT_EXPIRY_CHOICE).strip()
 
     now_d = datetime.now(IST).date()
     to_d = datetime.strptime(args.to_date, "%Y-%m-%d").date() if args.to_date else now_d
@@ -4716,13 +5414,13 @@ def run_backtest(args):
                 rvol_mode=args.rvol_mode, strategy=args.strategy,
                 time_stop_min=args.time_stop_min, allow_trap_reversal=args.allow_trap_reversal,
                 min_pillar_score=min_p_score, friction_pct=friction_pct,
+                expiry_choice=expiry_choice,
             )
             if ev:
                 day_all.append(ev)
                 if ev.get("qualified"):
                     day_quals.append(ev)
         last_regime = compute_market_regime(day_all, nifty_ctx, sess)
-        # Re-evaluate qualified stocks with causal day_regime so Pillar 6 (Regime + Sector Pack) is populated accurately
         day_quals_reg = []
         for q in day_quals:
             tup = bundles.get(q["symbol"])
@@ -4739,12 +5437,13 @@ def run_backtest(args):
                     strategy=args.strategy, time_stop_min=args.time_stop_min,
                     allow_trap_reversal=args.allow_trap_reversal,
                     min_pillar_score=min_p_score, friction_pct=friction_pct,
+                    expiry_choice=expiry_choice,
                 )
                 day_quals_reg.append(ev2 or q)
             else:
                 day_quals_reg.append(q)
         top_day = select_top_stocks_in_play(
-            day_quals_reg, top_n=args.top_n, rvol_mode=args.rvol_mode, strategy=args.strategy,
+            day_quals_reg, top_n=max(args.top_n, top_list_n * 2), rvol_mode=args.rvol_mode, strategy=args.strategy,
             regime_ctx=last_regime, min_pillar_score=min_p_score, only_all_9=only_all_9,
         )
         all_trades.extend(top_day)
@@ -4764,7 +5463,7 @@ def run_backtest(args):
     html_doc = build_html_report(
         last_selected, len(bundles), args.mode, snap_lbl, args.orb_min, ex_style,
         backtest_text=bt["text"], strategy=args.strategy, regime_ctx=last_regime,
-        compare_res=compare_res, min_pillar_score=min_p_score,
+        compare_res=compare_res, min_pillar_score=min_p_score, top_list_n=top_list_n,
     )
     out_path = args.html_out or f"System7_v3_BT_{args.strategy}_{args.mode}.html"
     if args.save_html:
@@ -4809,7 +5508,15 @@ def main():
     p.add_argument("--min-pillar-score", type=int, default=DEFAULT_MIN_PILLAR_SCORE, choices=[3, 4, 5],
                    help="Minimum score out of 5 required per pillar to count as GOOD (default: 4 -> allows at most 1 broken solution)")
     p.add_argument("--only-all-10", "--only-all-9", dest="only_all_9", action="store_true", default=False,
-                   help="Strictly return ONLY stocks that pass ALL 10 pillars (score >= --min-pillar-score on every pillar 1..10)")
+                   help="Strictly return ONLY stocks/strikes that pass ALL 10 pillars (score >= --min-pillar-score on every pillar 1..10)")
+    p.add_argument("--top-list-n", type=int, default=DEFAULT_TOP_LIST_N,
+                   help="Top N items shown in EACH sorted list: List 1 (by Pillars /10) and List 2 (by Score /50) (default: 5)")
+    p.add_argument("--expiry", default=DEFAULT_EXPIRY_CHOICE,
+                   help="Option expiry choice: 'current' (default), 'next', 'next2', 0/1/2..., 'monthly', or 'YYYY-MM-DD'")
+    p.add_argument("--strike-steps", type=int, default=DEFAULT_INDEX_STRIKE_WINDOW,
+                   help="Max strikes above & below Index spot in INDEX_OPTIONS mode (strictly capped <= 5; default: 5)")
+    p.add_argument("--index-symbol", default="",
+                   help="Optional comma-separated index filter in INDEX_OPTIONS mode (e.g., NIFTY or NIFTY,BANKNIFTY; default: all)")
     p.add_argument("--friction-pct", type=float, default=DEFAULT_FRICTION_PCT,
                    help="Round-trip NSE slippage + STT/GST/brokerage friction %% for P9.3 net expectancy (default: 0.12)")
     p.add_argument("--audit-log", default="",
@@ -4827,7 +5534,7 @@ def main():
     p.add_argument("--min-rvol", type=float, default=DEFAULT_MIN_RVOL, help="Minimum Relative Volume multiple (default: 2.0)")
     p.add_argument("--rvol-mode", default=DEFAULT_RVOL_MODE, choices=VALID_RVOL_MODES, help="RVOL mode: both (default), open, session")
     p.add_argument("--min-atr-pct", type=float, default=DEFAULT_MIN_ATR_PCT, help="Minimum 14-day Daily ATR %% (default: 1.2)")
-    p.add_argument("--top-n", type=int, default=DEFAULT_TOP_N, help="Top N institutional candidates (default: 10)")
+    p.add_argument("--top-n", type=int, default=DEFAULT_TOP_N, help="Shortlist pool size before Dual Top-5 ranking (default: 10)")
     p.add_argument("--max-reentries", type=int, default=DEFAULT_MAX_REENTRIES, choices=[0, 1], help="Max causal re-entries (default: 1)")
     p.add_argument("--capital", type=float, default=DEFAULT_CAPITAL, help="Trading capital in INR (default: 500000)")
     p.add_argument("--risk-pct", type=float, default=DEFAULT_RISK_PCT, help="Exact %% account risk per trade (default: 1.0)")
