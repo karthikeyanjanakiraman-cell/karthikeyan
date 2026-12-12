@@ -2177,6 +2177,13 @@ def evaluate_9pillar_scorecard(
     # S4.2 Tight Pre-Breakout Coil OR Confirmed VWAP Pullback (NEVER un-pulled-back WAIT VWAP FLAG or >105% ATR!)
     orb_atr_r = orb_range / max(atr14, EPS) if orb_range > 0.0 else 0.5
     s4_2 = (not atr_exhausted) and ((orb_atr_r <= 0.85) or ("PULLBACK" in playbook) or ("TRAP" in playbook))
+    s4_2_det = f"ATR {atr_used_pct:.0f}% · ORB/ATR {orb_atr_r:.2f}x"
+    if is_option_contract:
+        opt_orb_pct = (orb_range / max(orb_low, EPS)) * 100.0 if orb_low > 0.0 else 0.0
+        opt_day_chg_pct = ((cur_c - p_close) / max(p_close, EPS)) * 100.0 if p_close > 0.0 else 0.0
+        if (opt_orb_pct > 22.0) or (state == "PENDING" and opt_day_chg_pct > 20.0):
+            s4_2 = False
+            s4_2_det = f"Option Spike Exhausted (ORB {opt_orb_pct:.0f}% · Day {opt_day_chg_pct:+.1f}%)"
     # S4.3 Confirmed Close Breakout / Retest (not blind intrabar poke)
     s4_3 = (strategy != "classic") or (pos_range >= 0.60)
     # S4.4 Tight Structural Risk Envelope (risk_pct <= 1.40% for F&O / <= 1.25% cash; 20% premium for option contracts)
@@ -2204,7 +2211,7 @@ def evaluate_9pillar_scorecard(
 
     p4 = _build_pillar_result(4, "Entry Timing Precision", "Entry Timing", [
         {"id": "S4.1", "name": "VWAP Disparity / Exhaustion", "pass": bool(s4_1), "detail": f"{vw_disp_atr:.1f}x 5mATR ({vw_disp_pct:.2f}%){' · ATR Exhausted' if atr_exhausted else ''}"},
-        {"id": "S4.2", "name": "Coil / Non-Exhausted Entry", "pass": bool(s4_2), "detail": f"ATR {atr_used_pct:.0f}% · ORB/ATR {orb_atr_r:.2f}x"},
+        {"id": "S4.2", "name": "Coil / Non-Exhausted Entry", "pass": bool(s4_2), "detail": s4_2_det},
         {"id": "S4.3", "name": "Close/Retest Confirmation", "pass": bool(s4_3), "detail": f"{strategy.upper()} Confirmed"},
         {"id": "S4.4", "name": "Tight Risk Envelope", "pass": bool(s4_4), "detail": f"SL Risk {risk_pct:.2f}%"},
         {"id": "S4.5", "name": "VWAP Resumption Confirm", "pass": bool(s4_5), "detail": s4_5_det},
@@ -2326,6 +2333,17 @@ def evaluate_9pillar_scorecard(
         s6_2_det = f"{sector} (Solo · RRS {rrs:+.2f})"
     # S6.3 Index-Pullback Decoupling (RRS >= 0.25 & resilient on NIFTY dip)
     s6_3 = (rrs >= 0.25) and nifty_dipped_resilient
+    s6_3_det = f"RRS {rrs:+.2f} · Dip {'OK' if nifty_dipped_resilient else 'Weak'}"
+    if is_option_contract and isinstance(regime_ctx, dict):
+        _n_vs_vw = str(regime_ctx.get("nifty_vs_vwap") or "")
+        _n_orb = str(regime_ctx.get("nifty_orb_state") or "")
+        _br_vw = float(regime_ctx.get("breadth_vwap_pct") or 50.0)
+        if reg_side == "SHORT" and _n_vs_vw == "ABOVE" and (_n_orb == "ABOVE_ORB" or _br_vw >= 65.0):
+            s6_3 = False
+            s6_3_det = f"Fighting NIFTY ABOVE VWAP & {_br_vw:.0f}% >VWAP"
+        elif reg_side == "LONG" and _n_vs_vw == "BELOW" and (_n_orb == "BELOW_ORB" or _br_vw <= 35.0):
+            s6_3 = False
+            s6_3_det = f"Fighting NIFTY BELOW VWAP & {_br_vw:.0f}% >VWAP"
     # S6.4 Cross-Sectional Dispersion Active (σ_XS >= 0.90% OR clear trend ER >= 0.38)
     s6_4 = (disp_pct >= 0.90) or (nifty_er >= 0.38)
     # S6.5 Top Sector Leader (#1–#2 Only)
@@ -2344,7 +2362,7 @@ def evaluate_9pillar_scorecard(
     p6 = _build_pillar_result(6, "Regime & Sector Rotation", "Regime/Sector", [
         {"id": "S6.1", "name": "3-State Regime Alignment", "pass": bool(s6_1), "detail": f"{reg_bias} vs {reg_side}"},
         {"id": "S6.2", "name": "Sector Pack-Move", "pass": bool(s6_2), "detail": s6_2_det},
-        {"id": "S6.3", "name": "NIFTY Pullback Decoupling", "pass": bool(s6_3), "detail": f"RRS {rrs:+.2f} · Dip {'OK' if nifty_dipped_resilient else 'Weak'}"},
+        {"id": "S6.3", "name": "NIFTY Pullback Decoupling", "pass": bool(s6_3), "detail": s6_3_det},
         {"id": "S6.4", "name": "Dispersion / Trend Active", "pass": bool(s6_4), "detail": f"σ_XS {disp_pct:.2f}% · NIFTY ER {nifty_er:.2f}"},
         {"id": "S6.5", "name": "#1–#2 Sector Leader Only", "pass": bool(s6_5), "detail": s6_5_det},
     ], min_score=min_pillar_score)
@@ -2526,10 +2544,11 @@ def evaluate_9pillar_scorecard(
         if _p10_np > 0.0:
             _k_now = [k for k in _p10_nb.keys() if k <= m_close]
             _k_prv = [k for k in _p10_nb.keys() if k <= _p10_prev_m]
+            _p10_n_sgn = (-1 if opt_directional_side == "SHORT" else 1) if is_option_contract else sgn
             if _k_now:
-                _p10_n_now = ((float(_p10_nb[max(_k_now)]) - _p10_np) / _p10_np) * 100.0 * sgn
+                _p10_n_now = ((float(_p10_nb[max(_k_now)]) - _p10_np) / _p10_np) * 100.0 * _p10_n_sgn
             if _k_prv:
-                _p10_n_prev = ((float(_p10_nb[max(_k_prv)]) - _p10_np) / _p10_np) * 100.0 * sgn
+                _p10_n_prev = ((float(_p10_nb[max(_k_prv)]) - _p10_np) / _p10_np) * 100.0 * _p10_n_sgn
     _p10_alpha_now = _p10_stk_now - _p10_n_now
     _p10_alpha_prev = _p10_stk_prev - _p10_n_prev
     _p10_alpha_slope = _p10_alpha_now - _p10_alpha_prev
@@ -2542,6 +2561,38 @@ def evaluate_9pillar_scorecard(
         {"id": "S10.4", "name": "VWAP-Hug Cost Defense", "pass": bool(s10_4), "detail": f"VW-Hold {_p10_vw_hold * 100:.0f}% · Dip {_p10_adv_atr5:.2f}x · Ext {_p10_vw_ext:.2f}x"},
         {"id": "S10.5", "name": "RS Inflection & Decoupling", "pass": bool(s10_5), "detail": f"Alpha {_p10_alpha_now:+.2f}% (Δ{_p10_alpha_slope:+.2f}%) · RRS {rrs:+.2f}"},
     ], min_score=min_pillar_score)
+
+    # Fix A: Option strikes are derivatives of their underlying Index Spot — directional pillars (P1, P2, P3)
+    # MUST NOT inflate above broken Spot directional integrity (prevents weak 5/10 BANKNIFTY Spot yielding 8/10 PEs!)
+    if is_option_contract and isinstance(underlying_eval, dict):
+        _u_sc = underlying_eval.get("scorecard_10p") or underlying_eval.get("scorecard_9p") or {}
+        _u_pmap = {int(up["id"]): up for up in (_u_sc.get("pillars") or []) if isinstance(up, dict) and "id" in up}
+        _u_sym = str(underlying_eval.get("symbol") or "INDEX")
+        _u_side = str(underlying_eval.get("side") or "")
+        _u_aligned = (_u_side == reg_side)
+
+        def _cap_opt_pillar_to_spot(opt_p, pid_num: int):
+            u_p = _u_pmap.get(pid_num)
+            new_sols = []
+            u_sol_map = {str(us.get("id") or ""): us for us in ((u_p or {}).get("solutions") or [])}
+            for osol in opt_p["solutions"]:
+                ns = dict(osol)
+                sid = str(ns.get("id") or "")
+                if _u_aligned:
+                    us = u_sol_map.get(sid)
+                    if isinstance(us, dict) and (not us.get("pass")) and ns.get("pass"):
+                        ns["pass"] = False
+                        ns["detail"] = f"{_u_sym} Spot: {us.get('detail', 'Failed')}"
+                else:
+                    if sid in ("S1.5", "S2.2", "S3.4") and ns.get("pass"):
+                        ns["pass"] = False
+                        ns["detail"] = f"{_u_sym} Spot Opposite ({_u_side or 'NEUTRAL'})"
+                new_sols.append(ns)
+            return _build_pillar_result(pid_num, opt_p["name"], opt_p["short"], new_sols, min_score=min_pillar_score)
+
+        p1 = _cap_opt_pillar_to_spot(p1, 1)
+        p2 = _cap_opt_pillar_to_spot(p2, 2)
+        p3 = _cap_opt_pillar_to_spot(p3, 3)
 
     pillars = [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10]
     return _finalize_9pillar_summary(pillars, eval_bar["ts_lbl"], state, min_pillar_score=min_pillar_score)
@@ -2986,6 +3037,14 @@ def evaluate_symbol_session(
         rvol = round(max(open_rvol, cum_rvol), 2)
 
     # Stock-in-Play & Global Pre-Entry Eligibility Filters
+    if is_opt_strike and hist_days >= 1 and rvol < min_rvol:
+        return {
+            "symbol": symbol, "sector": sector, "session": target_sess, "qualified": False,
+            "reject_reason": f"Option Strike RVOL {rvol:.2f}x < {min_rvol:.1f}x",
+            "rvol": rvol, "open_rvol": open_rvol, "cum_rvol": cum_rvol,
+            "daily_atr_pct": round(daily_atr_pct, 2), "ltp": ltp, "vwap": vwap_now, "day_chg_pct": day_chg_pct,
+            "turnover_cr": turnover_cr,
+        }
     if not is_idx:
         if rvol < min_rvol:
             return {
@@ -3099,7 +3158,8 @@ def evaluate_symbol_session(
 
     # Determine Playbook Mode: Coiled ORB vs Extended Opening Drive (Wait for VWAP Flag/Retest!)
     orb_atr_ratio = orb_range / max(daily_atr14, EPS) if daily_atr14 > 0.0 else 0.50
-    is_extended_open = (strat in ("hybrid", "profile")) and (orb_atr_ratio > 0.85)
+    opt_wide_orb = is_opt_strike and (orb_low > 0.0) and ((orb_range / max(orb_low, EPS)) > 0.22)
+    is_extended_open = (strat in ("hybrid", "profile")) and ((orb_atr_ratio > 0.85) or opt_wide_orb)
 
     # Crabel Statistical Stretch Buffer (Model A & Hybrid — replaces blind 1-tick poke!)
     stretch_buf = round_tick(min(crabel_stretch * 0.25, daily_atr14 * 0.12), 1) if strat in ("quant", "hybrid") else TICK_SIZE
@@ -4238,6 +4298,17 @@ def print_console_report(selected, total_scanned: int, mode: str, snap_label: st
         print("=" * 158)
         return
 
+    if is_idx_mode:
+        best_idx_p10 = max((int(r.get("pillars_good_10") or 0) for r in valid_sel), default=0)
+        best_str_p10 = max((int(r.get("pillars_good_10") or 0) for r in primary_pool), default=0)
+        if best_idx_p10 < 7 or best_str_p10 < 8:
+            reg_b_c = str((regime_ctx or {}).get("regime_bias") or "SELECTIVE / CHOP")
+            print(
+                f" ⛔ STAND ASIDE — NO HIGH-CONVICTION INDEX TRADE | Best Index Spot: {best_idx_p10}/10 · "
+                f"Best Strike: {best_str_p10}/10 · Regime: {reg_b_c} (Watchlist Only)"
+            )
+            print("=" * 158)
+
     if dual["both_rows"]:
         b_lbl = "STRIKES" if (is_idx_mode and valid_strikes) else "STOCKS"
         b_txt = ", ".join(
@@ -4761,10 +4832,39 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             f"<tbody>{''.join(idx_trs)}</tbody></table></div>"
         )
 
+    # ★ Stand-Aside Guard Banner (when ALL underlying indices or strikes are weak in INDEX_OPTIONS mode)
+    no_trade_banner = ""
+    weak_idx_regime = False
+    if is_idx_mode:
+        best_idx_p10 = max((int(r.get("pillars_good_10") or 0) for r in valid_sel), default=0)
+        best_str_p10 = max((int(r.get("pillars_good_10") or 0) for r in primary_pool), default=0)
+        if best_idx_p10 < 7 or best_str_p10 < 8:
+            weak_idx_regime = True
+            reg_b_h = html_lib.escape(str((regime_ctx or {}).get("regime_bias") or "SELECTIVE / CHOP"))
+            no_trade_banner = (
+                f"<table width='100%' cellpadding='0' cellspacing='0' border='0' bgcolor='#3b0a0a' class='s7-card' "
+                f"style='width:100%;margin-top:14px;background-color:#3b0a0a;border:1px solid #ef4444;border-radius:10px;border-collapse:separate;'>"
+                f"<tr><td style='padding:10px 12px;font-size:11px;color:#fecaca;line-height:1.45;'>"
+                f"<b style='color:#f87171;font-size:12px;'>⛔ STAND ASIDE — NO HIGH-CONVICTION INDEX TRADE</b><br/>"
+                f"Best Underlying Index Spot: <b>{best_idx_p10}/10</b> (need ≥ 7/10) &nbsp;·&nbsp; "
+                f"Best Option Strike: <b>{best_str_p10}/10</b> (need ≥ 8/10) &nbsp;·&nbsp; Regime: <b>{reg_b_h}</b>.<br/>"
+                f"<span style='color:#fca5a5;font-size:10px;'>Rankings below are <b>Watchlist-Only</b> until an underlying Index Spot clears ≥ 7/10 and a strike confirms breakout.</span>"
+                f"</td></tr></table>"
+            )
+
     # ★ PASSED BOTH TOP-5 LISTS Executive Callout Banner
     entity_plural = "INDEX OPTION STRIKES (±5 OF SPOT)" if use_strike_lists else "STOCKS"
     if dual["both_rows"]:
         both_rows_html = []
+        b_card_bg = "#111827" if weak_idx_regime else "#071a14"
+        b_card_brd = "#64748b" if weak_idx_regime else "#f59e0b"
+        b_row_bg = "#0f172a" if weak_idx_regime else "#062318"
+        b_row_brd = "#334155" if weak_idx_regime else "#16a34a"
+        b_sub_txt = (
+            "⚠ Watchlist Only — Ranked in both Top-5 lists, but NO strike clears high-conviction threshold yet"
+            if weak_idx_regime
+            else f"Qualified in Top {k} by Pillars Cleared (/10) AND Top {k} by Total Score (/50) simultaneously"
+        )
         for br in dual["both_rows"]:
             buid = _row_uid(br)
             bp_ok = int(br.get("pillars_good_10") or 0)
@@ -4773,7 +4873,7 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
             br_s = dual["rank_score"].get(buid, "-")
             b_tag = f" · {_fmt_offset_tag(br)}" if br.get("is_option_strike") else f" · {br.get('sector', '')}"
             both_rows_html.append(
-                f"<div style='margin-top:5px;padding:6px 8px;background-color:#062318;border:1px solid #16a34a;border-radius:6px;font-size:10.8px;line-height:1.35;'>"
+                f"<div style='margin-top:5px;padding:6px 8px;background-color:{b_row_bg};border:1px solid {b_row_brd};border-radius:6px;font-size:10.8px;line-height:1.35;'>"
                 f"<b class='s7-gold' style='color:#fbbf24;'>★ {html_lib.escape(br['symbol'])}</b> "
                 f"<span style='color:#86efac;font-weight:700;'>{html_lib.escape(br['action_label'])}</span>"
                 f"<span style='color:#94a3b8;font-size:9.8px;'>{html_lib.escape(b_tag)}</span><br/>"
@@ -4782,20 +4882,22 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
                 f"</div>"
             )
         both_banner = (
-            f"<table width='100%' cellpadding='0' cellspacing='0' border='0' bgcolor='#071a14' class='s7-card' "
-            f"style='width:100%;margin-top:14px;background-color:#071a14;border:1px solid #f59e0b;border-radius:10px;border-collapse:separate;'>"
+            f"{no_trade_banner}"
+            f"<table width='100%' cellpadding='0' cellspacing='0' border='0' bgcolor='{b_card_bg}' class='s7-card' "
+            f"style='width:100%;margin-top:14px;background-color:{b_card_bg};border:1px solid {b_card_brd};border-radius:10px;border-collapse:separate;'>"
             f"<tr><td style='padding:11px 13px;'>"
             f"<div class='s7-gold' style='font-size:12.8px;font-weight:800;color:#fbbf24;line-height:1.3;'>"
             f"★ {entity_plural} PASSING BOTH TOP-{k} LISTS ({len(dual['both_rows'])})"
             f"</div>"
-            f"<div style='font-size:10.2px;color:#a7f3d0;margin-top:2px;line-height:1.35;'>"
-            f"Qualified in Top {k} by Pillars Cleared (/10) AND Top {k} by Total Score (/50) simultaneously"
+            f"<div style='font-size:10.2px;color:{'#fde68a' if weak_idx_regime else '#a7f3d0'};margin-top:2px;line-height:1.35;'>"
+            f"{b_sub_txt}"
             f"</div>"
             f"{''.join(both_rows_html)}"
             f"</td></tr></table>"
         )
     else:
         both_banner = (
+            f"{no_trade_banner}"
             f"<table width='100%' cellpadding='0' cellspacing='0' border='0' bgcolor='#0f172a' class='s7-card' "
             f"style='width:100%;margin-top:14px;background-color:#0f172a;border:1px solid #334155;border-radius:8px;border-collapse:separate;'>"
             f"<tr><td style='padding:10px 12px;font-size:10.8px;color:#94a3b8;'>"
