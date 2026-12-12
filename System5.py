@@ -578,18 +578,22 @@ def resample_session_bars(bars_1m, tf_min: int):
         return []
     buckets = {}
     order = []
+    sess_last_min = {}
     for b in bars_1m:
         m = int(b["min"])
         if m < SESSION_OPEN_MIN or m >= SESSION_CLOSE_MIN:
             continue
+        s_k = b["sess"]
+        if m > sess_last_min.get(s_k, -1):
+            sess_last_min[s_k] = m
         offset = ((m - SESSION_OPEN_MIN) // tf_min) * tf_min
         b_open = SESSION_OPEN_MIN + offset
         b_close = min(SESSION_CLOSE_MIN, b_open + tf_min)
-        key = (b["sess"], b_open)
+        key = (s_k, b_open)
         if key not in buckets:
             hh, mm = divmod(b_close, 60)
             buckets[key] = {
-                "sess": b["sess"],
+                "sess": s_k,
                 "min_open": b_open,
                 "min_close": b_close,
                 "ts_lbl": f"{hh:02d}:{mm:02d}",
@@ -623,6 +627,7 @@ def resample_session_bars(bars_1m, tf_min: int):
         cum_pv += tp * vol
         cum_v += vol
         bk["vwap"] = round(cum_pv / max(cum_v, EPS), 2)
+        bk["is_complete"] = (sess_last_min.get(bk["sess"], -1) >= int(bk["min_close"]) - 1)
     return out
 
 
@@ -754,7 +759,9 @@ def load_nse_universe(ref_date=None):
                     if ikey:
                         rec["fut_expiries"][exp_s] = ikey
                     continue
-                eb = rec["expiries"].setdefault(exp_s, {"strikes": set(), "ce_keys": {}, "pe_keys": {}})
+                eb = rec["expiries"].setdefault(exp_s, {"strikes": set(), "ce_keys": {}, "pe_keys": {}, "lot_size": 0})
+                if eb["lot_size"] <= 0 and it.get("lot_size"):
+                    eb["lot_size"] = int(it.get("lot_size") or 0)
                 sk = float(it.get("strike_price") or 0.0)
                 if sk > 0.0:
                     eb["strikes"].add(sk)
@@ -787,6 +794,7 @@ def load_nse_universe(ref_date=None):
                     "strikes": sorted(fm["expiries"][e_str]["strikes"]),
                     "ce_keys": dict(fm["expiries"][e_str]["ce_keys"]),
                     "pe_keys": dict(fm["expiries"][e_str]["pe_keys"]),
+                    "lot_size": int(fm["expiries"][e_str].get("lot_size") or fm["lot_size"]),
                 }
                 for e_str in exp_list
             }
@@ -986,6 +994,7 @@ def resolve_expiry_for_target(target, expiry_choice: str = DEFAULT_EXPIRY_CHOICE
         "strikes": list(slot.get("strikes") or []),
         "ce_keys": dict(slot.get("ce_keys") or {}),
         "pe_keys": dict(slot.get("pe_keys") or {}),
+        "lot_size": int(slot.get("lot_size") or target.get("lot_size") or 0),
         "all_expiries": all_exps,
     }
 
@@ -1053,7 +1062,8 @@ def select_atm_option_strike(
             pick_idx = atm_idx + 1
     k = strikes[pick_idx]
     k_str = f"{int(k)}" if abs(k - round(k)) < 1e-6 else f"{k:.2f}"
-    lot_sz = int(target.get("lot_size") or 0)
+    exp_lot_sz = int(((target.get("expiry_map") or {}).get(exp) or {}).get("lot_size") or 0)
+    lot_sz = int(exp_lot_sz or target.get("lot_size") or 0)
     is_itm1 = (pick_idx != atm_idx) if prefer_itm1 else False
     est_delta = 0.64 if is_itm1 else 0.50
     opt_key = str(key_map.get(k) or "")
@@ -1117,7 +1127,7 @@ def build_index_option_strike_targets(
     hi_idx = min(len(strikes) - 1, atm_idx + steps)
 
     usym = str(index_target.get("symbol") or "NIFTY")
-    lot_sz = int(index_target.get("lot_size") or 0)
+    lot_sz = int(exp_info.get("lot_size") or index_target.get("lot_size") or 0)
     exp_s = exp_info["expiry"]
     dte_val = int(exp_info["dte"])
     atm_strike = strikes[atm_idx]
@@ -1146,6 +1156,17 @@ def build_index_option_strike_targets(
                 moneyness = f"OTM-{dist}"
                 est_delta = otm_deltas.get(dist, 0.10)
 
+            # Companion 2-step OTM short leg for P5.3 Vega-Neutral Vertical Debit Spread on high-IV/gap days
+            short_idx = min(len(strikes) - 1, idx + 2) if opt_type == "CE" else max(0, idx - 2)
+            short_k = strikes[short_idx]
+            short_k_str = f"{int(short_k)}" if abs(short_k - round(short_k)) < 1e-6 else f"{short_k:.2f}"
+            spread_contract = (
+                f"DEBIT SPREAD: Buy {k_str} / Sell {short_k_str} {opt_type} ({exp_s})"
+                if short_k != k
+                else ""
+            )
+            use_spread_init = bool((float(underlying_atr_pct or 0.0) >= 1.8) and spread_contract)
+
             contract = f"{usym} {k_str} {opt_type} ({exp_s})"
             preset_si = {
                 "contract": contract,
@@ -1163,9 +1184,9 @@ def build_index_option_strike_targets(
                 "atm_strike": atm_strike,
                 "underlying_symbol": usym,
                 "underlying_spot": round(float(spot_px), 2),
-                "short_leg_strike": 0.0,
-                "debit_spread_contract": "",
-                "use_debit_spread": False,
+                "short_leg_strike": short_k,
+                "debit_spread_contract": spread_contract,
+                "use_debit_spread": use_spread_init,
             }
             out.append({
                 "symbol": f"{usym} {k_str} {opt_type}",
@@ -1221,15 +1242,20 @@ def fetch_live_option_quote(opt_key: str):
     ask = float((sells[0] or {}).get("price") or 0.0) if sells else 0.0
     mid = 0.5 * (bid + ask) if (bid > 0.0 and ask > 0.0) else ltp
     has_book = (bid > 0.0 and ask >= bid and mid > 0.0)
-    spread_pct = round(((ask - bid) / max(mid, EPS)) * 100.0, 2) if has_book else 0.0
+    spread_pct = round(((ask - bid) / max(mid, EPS)) * 100.0, 2) if has_book else None
     oi = int(float(q.get("oi") or 0.0))
     vol = int(float(q.get("volume") or 0.0))
-    liquid_ok = (ltp > 0.0) and (spread_pct <= DEFAULT_MAX_OPT_SPREAD_PCT) and (oi > 0 or vol > 0 or has_book)
+    # Fail-closed quote hygiene: never treat missing order book as 0.0% spread!
+    liquid_ok = (ltp > 0.0) and (
+        (has_book and spread_pct <= DEFAULT_MAX_OPT_SPREAD_PCT and (oi > 0 or vol > 0))
+        or ((not has_book) and vol >= 50000 and oi >= 50000)
+    )
     return {
         "opt_ltp": round(ltp, 2),
         "opt_bid": round(bid, 2),
         "opt_ask": round(ask, 2),
         "opt_spread_pct": spread_pct,
+        "has_book": has_book,
         "opt_oi": oi,
         "opt_vol": vol,
         "liquid_ok": liquid_ok,
@@ -1502,7 +1528,7 @@ def fetch_live_derivatives_context(target, spot_px: float):
 # ==============================================================================
 # 3. CORE CAUSAL RVOL + GLOBAL PLAYBOOK + 4-PILLAR CONFLUENCE ENGINE
 # ==============================================================================
-def compute_opening_rvol(bars_1m, target_sess: str, orb_min: int = DEFAULT_ORB_MIN, lookback_days: int = 14):
+def compute_opening_rvol(bars_1m, target_sess: str, orb_min: int = DEFAULT_ORB_MIN, lookback_days: int = 14, use_median: bool = False):
     """Exact Zarattini Opening Relative Volume over [09:15, 09:15 + orb_min)."""
     open_end = SESSION_OPEN_MIN + orb_min
     vol_by_sess = {}
@@ -1516,11 +1542,16 @@ def compute_opening_rvol(bars_1m, target_sess: str, orb_min: int = DEFAULT_ORB_M
     prior_vols = [vol_by_sess[s] for s in prior_sessions if vol_by_sess[s] > 0.0]
     if not prior_vols or today_vol <= 0.0:
         return 0.0, today_vol, 0.0, len(prior_vols)
-    avg_vol = sum(prior_vols) / float(len(prior_vols))
-    return round(today_vol / max(avg_vol, EPS), 2), today_vol, avg_vol, len(prior_vols)
+    if use_median:
+        spv = sorted(prior_vols)
+        mid_i = len(spv) // 2
+        base_vol = spv[mid_i] if (len(spv) % 2 == 1) else (0.5 * (spv[mid_i - 1] + spv[mid_i]))
+    else:
+        base_vol = sum(prior_vols) / float(len(prior_vols))
+    return round(today_vol / max(base_vol, EPS), 2), today_vol, base_vol, len(prior_vols)
 
 
-def compute_cumulative_rvol(bars_1m, target_sess: str, cutoff_min: int, lookback_days: int = 14):
+def compute_cumulative_rvol(bars_1m, target_sess: str, cutoff_min: int, lookback_days: int = 14, use_median: bool = False):
     """Strictly Causal Cumulative Session Relative Volume over [09:15, cutoff_min)."""
     end_m = max(SESSION_OPEN_MIN + 1, min(int(cutoff_min), SESSION_CLOSE_MIN))
     vol_by_sess = {}
@@ -1534,8 +1565,13 @@ def compute_cumulative_rvol(bars_1m, target_sess: str, cutoff_min: int, lookback
     prior_vols = [vol_by_sess[s] for s in prior_sessions if vol_by_sess[s] > 0.0]
     if not prior_vols or today_vol <= 0.0:
         return 0.0, today_vol, 0.0, len(prior_vols)
-    avg_vol = sum(prior_vols) / float(len(prior_vols))
-    return round(today_vol / max(avg_vol, EPS), 2), today_vol, avg_vol, len(prior_vols)
+    if use_median:
+        spv = sorted(prior_vols)
+        mid_i = len(spv) // 2
+        base_vol = spv[mid_i] if (len(spv) % 2 == 1) else (0.5 * (spv[mid_i - 1] + spv[mid_i]))
+    else:
+        base_vol = sum(prior_vols) / float(len(prior_vols))
+    return round(today_vol / max(base_vol, EPS), 2), today_vol, base_vol, len(prior_vols)
 
 
 def find_session_qualify_time(bars_1m, target_sess: str, cutoff_min: int, min_rvol: float,
@@ -2227,9 +2263,15 @@ def evaluate_9pillar_scorecard(
         s5_1_det = f"{strike_info.get('moneyness', 'ATM')} (~{float(strike_info.get('est_delta') or 0.5):.2f}Δ)"
         # S5.2 Live Bid-Ask Spread <= 1.25% & Liquidity Guard
         if isinstance(opt_quote, dict) and float(opt_quote.get("opt_ltp") or 0.0) > 0.0:
-            sp_p = float(opt_quote.get("opt_spread_pct") or 0.0)
-            s5_2 = bool(opt_quote.get("liquid_ok", sp_p <= DEFAULT_MAX_OPT_SPREAD_PCT))
-            s5_2_det = f"Spr {sp_p:.2f}% · OI {int(opt_quote.get('opt_oi') or 0):,}"
+            sp_raw = opt_quote.get("opt_spread_pct")
+            has_bk = opt_quote.get("has_book", sp_raw is not None)
+            if has_bk and sp_raw is not None:
+                sp_p = float(sp_raw)
+                s5_2 = bool(opt_quote.get("liquid_ok", sp_p <= DEFAULT_MAX_OPT_SPREAD_PCT))
+                s5_2_det = f"Spr {sp_p:.2f}% · OI {int(opt_quote.get('opt_oi') or 0):,}"
+            else:
+                s5_2 = bool(opt_quote.get("liquid_ok", False))
+                s5_2_det = f"No Depth · Vol {int(opt_quote.get('opt_vol') or 0):,} · OI {int(opt_quote.get('opt_oi') or 0):,}"
         else:
             # Historical/Replay snapshot: require genuine institutional F&O cash turnover (>= Rs. 35 Cr)
             # instead of granting an automatic RVOL bypass to illiquid mid-caps (e.g. VMM at Rs. 16 Cr)!
@@ -2245,15 +2287,29 @@ def evaluate_9pillar_scorecard(
         s5_3_det = "Debit Spread Guard" if strike_info.get("use_debit_spread") else (f"Normal IV (ATR {(underlying_atr_pct if is_option_contract and underlying_atr_pct > 0 else daily_atr_pct):.1f}%)" if s5_3 else "High IV — Use Spread")
         # S5.4 Dealer Gamma / Call-Put Wall Clearance >= 0.5x ATR (or OI unwinding)
         if isinstance(deriv_ctx, dict) and deriv_ctx.get("live"):
-            wall_px = float(deriv_ctx.get("call_wall" if side == "LONG" else "put_wall") or 0.0)
-            wall_oi_chg = float(deriv_ctx.get("ce_oi_chg" if side == "LONG" else "pe_oi_chg") or 0.0)
-            if wall_px > 0.0:
-                clearance = ((wall_px - cur_c) if side == "LONG" else (cur_c - wall_px))
-                s5_4 = (clearance >= 0.50 * atr14) or (clearance <= 0.0) or (wall_oi_chg < 0.0)
-                s5_4_det = f"Wall {wall_px:.0f} (Clr {clearance/max(atr14,EPS):.2f}x ATR)"
+            if is_option_contract:
+                wall_side = (opt_directional_side or side)
+                wall_px = float(deriv_ctx.get("call_wall" if wall_side == "LONG" else "put_wall") or 0.0)
+                wall_oi_chg = float(deriv_ctx.get("ce_oi_chg" if wall_side == "LONG" else "pe_oi_chg") or 0.0)
+                u_spot_v = float((underlying_eval or {}).get("ltp") or strike_info.get("underlying_spot") or 0.0)
+                u_atr_v = max((u_spot_v * underlying_atr_pct / 100.0) if (u_spot_v > 0.0 and underlying_atr_pct > 0.0) else (u_spot_v * 0.01), EPS)
+                if wall_px > 0.0 and u_spot_v > 0.0:
+                    clearance = ((wall_px - u_spot_v) if wall_side == "LONG" else (u_spot_v - wall_px))
+                    s5_4 = (clearance >= 0.50 * u_atr_v) or (clearance <= 0.0) or (wall_oi_chg < 0.0)
+                    s5_4_det = f"Spot Wall {wall_px:.0f} (Clr {clearance/max(u_atr_v, EPS):.2f}x SpotATR)"
+                else:
+                    s5_4 = True
+                    s5_4_det = "No Blocking Wall"
             else:
-                s5_4 = True
-                s5_4_det = "No Blocking Wall"
+                wall_px = float(deriv_ctx.get("call_wall" if side == "LONG" else "put_wall") or 0.0)
+                wall_oi_chg = float(deriv_ctx.get("ce_oi_chg" if side == "LONG" else "pe_oi_chg") or 0.0)
+                if wall_px > 0.0:
+                    clearance = ((wall_px - cur_c) if side == "LONG" else (cur_c - wall_px))
+                    s5_4 = (clearance >= 0.50 * atr14) or (clearance <= 0.0) or (wall_oi_chg < 0.0)
+                    s5_4_det = f"Wall {wall_px:.0f} (Clr {clearance/max(atr14,EPS):.2f}x ATR)"
+                else:
+                    s5_4 = True
+                    s5_4_det = "No Blocking Wall"
         else:
             # Proxy: no Virgin CPR blocking directly ahead within 0.35x ATR
             v_blk = False
@@ -2264,10 +2320,18 @@ def evaluate_9pillar_scorecard(
                     v_blk = True
             s5_4 = not v_blk
             s5_4_det = "Clear Path" if s5_4 else "Virgin CPR Wall"
-        # S5.5 Expiry-Week DTE > 5 Guard (or rolled to Next-Month)
+        # S5.5 Expiry-Week DTE > 5 Guard (or rolled to Next-Month; INDEX_OPTIONS requires >= 2d DTE to avoid 0-1d Gamma/Theta cliff)
         dte_val = int(strike_info.get("dte") if strike_info.get("dte") is not None else 15)
-        s5_5 = (dte_val > DEFAULT_DTE_ROLL_DAYS) or bool(strike_info.get("rolled_next_month")) or (mode == "INDEX_OPTIONS")
-        s5_5_det = f"DTE {dte_val}d" + (" (Rolled)" if strike_info.get("rolled_next_month") else "")
+        if mode == "INDEX_OPTIONS":
+            s5_5 = (dte_val >= 2) or bool(strike_info.get("rolled_next_month"))
+            s5_5_det = (
+                f"DTE {dte_val}d (Gamma/Theta Cliff — Use --expiry next)"
+                if not s5_5
+                else f"DTE {dte_val}d" + (" (Rolled)" if strike_info.get("rolled_next_month") else "")
+            )
+        else:
+            s5_5 = (dte_val > DEFAULT_DTE_ROLL_DAYS) or bool(strike_info.get("rolled_next_month"))
+            s5_5_det = f"DTE {dte_val}d" + (" (Rolled)" if strike_info.get("rolled_next_month") else "")
     else:
         # Cash Equity mode: no option Greeks decay, verify cash liquidity & clear path
         s5_1, s5_1_det = True, "Cash 1.00Δ"
@@ -2710,8 +2774,10 @@ def apply_portfolio_pillar8_and_rank(
             continue
         if r.get("is_option_strike"):
             sec = f"{r.get('underlying_symbol') or 'INDEX'} {r.get('opt_type') or 'OPT'}"
+            exp_dir = "LONG" if str(r.get("opt_type") or "CE") == "CE" else "SHORT"
         else:
             sec = str(r.get("sector") or get_stock_sector(r.get("symbol", "")))
+            exp_dir = str(r.get("side") or "LONG")
         side = str(r.get("side") or "LONG")
         st = str(r.get("status") or "")
         is_live_open = st in ("ACTIVE", "IN_TREND")
@@ -2723,19 +2789,19 @@ def apply_portfolio_pillar8_and_rank(
         s8_1 = (sec_rank == 1) if r.get("is_option_strike") else ((sec_rank == 1) or (sec == "INDEX"))
         s8_1_det = f"#1 in {sec}" if s8_1 else f"Dup #{sec_rank} in {sec} (Correlated)"
 
-        # S8.2 Portfolio Heat <= 3% & Max-3 Same-Direction
+        # S8.2 Portfolio Heat <= 3% & Max-3 Same-Direction (Signed Delta-Direction for Option Strikes: CE=LONG, PE=SHORT)
         # ONLY live open positions at INIT SL consume portfolio heat; PENDING checks available headroom without eating heat!
         trade_heat = float(r.get("actual_cap_risk_pct") or r.get("risk_pct_eff") or (DEFAULT_RISK_PCT * reg_mult))
         is_risk_free = (r.get("sl_stage") not in ("INIT", ""))
         if is_live_open:
             add_heat = 0.0 if is_risk_free else trade_heat
-            s8_2 = (dir_counts[side] < max_same_dir) and ((open_heat_pct + add_heat) <= max_heat_pct + 1e-6)
+            s8_2 = (dir_counts[exp_dir] < max_same_dir) and ((open_heat_pct + add_heat) <= max_heat_pct + 1e-6)
             if s8_2:
-                dir_counts[side] += 1
+                dir_counts[exp_dir] += 1
                 open_heat_pct += add_heat
-            s8_2_det = f"Dir {dir_counts[side]}/{max_same_dir} · Open Heat {open_heat_pct:.2f}%/{max_heat_pct:.1f}%"
+            s8_2_det = f"Dir {dir_counts[exp_dir]}/{max_same_dir} · Open Heat {open_heat_pct:.2f}%/{max_heat_pct:.1f}%"
         elif is_pending:
-            s8_2 = (dir_counts[side] < max_same_dir) and ((open_heat_pct + trade_heat) <= max_heat_pct + 1e-6)
+            s8_2 = (dir_counts[exp_dir] < max_same_dir) and ((open_heat_pct + trade_heat) <= max_heat_pct + 1e-6)
             s8_2_det = f"Watch Headroom · Open {open_heat_pct:.2f}%+{trade_heat:.2f}%/{max_heat_pct:.1f}%"
         else:
             s8_2 = True
@@ -3023,10 +3089,16 @@ def evaluate_symbol_session(
     orb_body_pct = abs(orb_close - orb_open) / orb_range
     gap_atr = abs(orb_open - prev_close) / max(daily_atr14, EPS) if daily_atr14 > 0.0 else 0.0
 
-    open_rvol, today_open_vol, _, hist_days = compute_opening_rvol(hist_1m, target_sess, orb_min=orb_min)
-    last_1m_end = int(day_1m[-1]["min"]) + 1
-    cum_rvol_end = last_1m_end if live_audit else min(last_1m_end, IB_END_MIN)
-    cum_rvol, today_cum_vol, _, _ = compute_cumulative_rvol(hist_1m, target_sess, cutoff_min=cum_rvol_end)
+    if is_opt_strike:
+        open_rvol, today_open_vol, _, hist_days = compute_opening_rvol(hist_1m, target_sess, orb_min=orb_min, lookback_days=3, use_median=True)
+        last_1m_end = int(day_1m[-1]["min"]) + 1
+        cum_rvol_end = last_1m_end if live_audit else min(last_1m_end, IB_END_MIN)
+        cum_rvol, today_cum_vol, _, _ = compute_cumulative_rvol(hist_1m, target_sess, cutoff_min=cum_rvol_end, lookback_days=3, use_median=True)
+    else:
+        open_rvol, today_open_vol, _, hist_days = compute_opening_rvol(hist_1m, target_sess, orb_min=orb_min)
+        last_1m_end = int(day_1m[-1]["min"]) + 1
+        cum_rvol_end = last_1m_end if live_audit else min(last_1m_end, IB_END_MIN)
+        cum_rvol, today_cum_vol, _, _ = compute_cumulative_rvol(hist_1m, target_sess, cutoff_min=cum_rvol_end)
 
     rmode = (rvol_mode or DEFAULT_RVOL_MODE).lower()
     if rmode == "open":
@@ -3271,6 +3343,10 @@ def evaluate_symbol_session(
                 exit_reason = f"No confirmed setup before {_fmt_min(eff_cutoff_final)} IST"
                 break
 
+            # Kakutei-Ashi (Confirmed-Close) Rule: never trigger close-confirmed breakout entries on an unclosed partial 5m bar!
+            if strat != "classic" and not b.get("is_complete", True):
+                continue
+
             triggered = False
             fill_px = entry_trigger
             struct_anchor = 0.0
@@ -3278,8 +3354,9 @@ def evaluate_symbol_session(
             # --------------------------------------------------------------
             # PLAYBOOK C: Mark Fisher C-Point / Indian Trap Reversal (SWIGGY Pattern!)
             # If initial side failed/stalled & price VIOLENTLY reclaims opposite ORB edge + VWAP + PrevClose
+            # (Long-Only Convexity Rule: disabled on option strikes so options NEVER flip to naked short-selling!)
             # --------------------------------------------------------------
-            if allow_trap_reversal and strat in ("hybrid", "profile") and (not trap_flipped) and (not atr_chase_blocked) and m_close <= PULLBACK_CUTOFF_MIN:
+            if allow_trap_reversal and (not is_opt_strike) and strat in ("hybrid", "profile") and (not trap_flipped) and (not atr_chase_blocked) and m_close <= PULLBACK_CUTOFF_MIN:
                 opp_side = "SHORT" if side == "LONG" else "LONG"
                 opp_trig = _calc_trigger(opp_side)
                 if opp_side == "LONG":
@@ -3694,6 +3771,10 @@ def evaluate_symbol_session(
     high_iv_mode = (daily_atr_pct >= 3.6) or (gap_atr >= 0.55)
     if is_opt_strike:
         strike_info = dict(option_strike_meta.get("preset_strike_info") or {})
+        _u_atr_p = float(option_strike_meta.get("underlying_atr_pct") or 0.0)
+        _opt_high_iv = ((_u_atr_p >= 1.8) if _u_atr_p > 0.0 else False) or (gap_atr >= 0.55)
+        if _opt_high_iv and strike_info.get("debit_spread_contract"):
+            strike_info["use_debit_spread"] = True
         lot_sz = int(strike_info.get("lot_size") or option_strike_meta.get("lot_size") or 0)
         if lot_sz > 0:
             per_lot_risk = max(1.0, risk_dist * lot_sz)
@@ -4336,7 +4417,8 @@ def print_console_report(selected, total_scanned: int, mode: str, snap_label: st
             oq = r.get("opt_quote")
             if isinstance(oq, dict) and oq.get("opt_ltp", 0) > 0:
                 fb = " [USE FUT/CASH]" if oq.get("fallback_vehicle") else ""
-                stk += f" [₹{oq['opt_ltp']:.1f} · Spr {oq['opt_spread_pct']:.2f}%{fb}]"
+                sp_s = f"Spr {float(oq['opt_spread_pct']):.2f}%" if oq.get("opt_spread_pct") is not None else "No Depth"
+                stk += f" [₹{oq['opt_ltp']:.1f} · {sp_s}{fb}]"
             elif r.get("strike_info"):
                 stk += " [Replay Proxy]"
             print(
@@ -4618,10 +4700,11 @@ def build_html_report(selected, total_scanned: int, mode: str, snap_label: str, 
 
         oq = r.get("opt_quote")
         if isinstance(oq, dict) and oq.get("opt_ltp", 0) > 0:
-            is_liq = oq.get("liquid_ok") if "liquid_ok" in oq else oq.get("liquid", float(oq.get("opt_spread_pct", 99.0)) <= DEFAULT_MAX_OPT_SPREAD_PCT)
+            is_liq = oq.get("liquid_ok") if "liquid_ok" in oq else oq.get("liquid", (oq.get("opt_spread_pct") is not None and float(oq.get("opt_spread_pct")) <= DEFAULT_MAX_OPT_SPREAD_PCT))
             sp_col = "#34d399" if is_liq else "#f87171"
             fb_txt = f" · <b>{html_lib.escape(oq['fallback_vehicle'])}</b>" if oq.get("fallback_vehicle") else ""
-            oq_line = f"<div style='font-size:9.8px;color:{sp_col};margin-top:2px;line-height:1.25;'>Opt ₹{oq['opt_ltp']:.2f} · Spr {oq['opt_spread_pct']:.2f}% · OI {oq['opt_oi']:,}{fb_txt}</div>"
+            sp_disp = f"Spr {float(oq['opt_spread_pct']):.2f}%" if oq.get("opt_spread_pct") is not None else "No Depth"
+            oq_line = f"<div style='font-size:9.8px;color:{sp_col};margin-top:2px;line-height:1.25;'>Opt ₹{oq['opt_ltp']:.2f} · {sp_disp} · OI {oq['opt_oi']:,}{fb_txt}</div>"
         elif si.get("contract"):
             oq_line = "<div style='font-size:9.4px;color:#94a3b8;margin-top:2px;font-style:italic;'>Replay / Offline · Turnover Proxy</div>"
         else:
@@ -5066,9 +5149,17 @@ def send_rvol_email(selected, total_scanned: int, mode: str, snap_label: str, or
     pnd_n = sum(1 for r in primary_pool if r["status"] == "PENDING")
     reg_s = (regime_ctx or {}).get("regime_bias", "LIVE")
     exp_tag = f" | Exp:{expiry_meta['summary']}" if (isinstance(expiry_meta, dict) and expiry_meta.get("summary") and mode == "INDEX_OPTIONS") else ""
+    best_idx_p10 = max((int(r.get("pillars_good_10") or 0) for r in valid_sel), default=0)
+    best_str_p10 = max((int(r.get("pillars_good_10") or 0) for r in primary_pool), default=0)
+    weak_idx_subj = (mode == "INDEX_OPTIONS") and (best_idx_p10 < 7 or best_str_p10 < 8)
+    subj_lead = (
+        f"⛔ STAND ASIDE (WEAK · Spot {best_idx_p10}/10 · Strike {best_str_p10}/10)"
+        if weak_idx_subj
+        else f"★ {both_n} Both-Lists · {all10_n} All-10"
+    )
     msg = EmailMessage()
     msg["Subject"] = (
-        f"[System7 v3 {strategy.upper()} {mode}] [{snap_label}] ★ {both_n} Both-Lists · {all10_n} All-10{exp_tag} | {reg_s} | {act_n} Act · {trd_n} Trd · {pnd_n} Watch"
+        f"[System7 v3 {strategy.upper()} {mode}] [{snap_label}] {subj_lead}{exp_tag} | {reg_s} | {act_n} Act · {trd_n} Trd · {pnd_n} Watch"
     )
     msg["From"] = sender
     msg["To"] = ", ".join(rcpts)
