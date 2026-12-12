@@ -1979,6 +1979,7 @@ def evaluate_9pillar_scorecard(
     is_option_contract: bool = False,
     opt_directional_side: str = "",
     underlying_atr_pct: float = 0.0,
+    underlying_eval=None,
 ):
     """
     Evaluate ALL 10 Worldwide Institutional Pillars × 5 Concrete Solutions (= 50 checks).
@@ -2027,16 +2028,18 @@ def evaluate_9pillar_scorecard(
             if cand_n:
                 n_close = n_bars[max(cand_n)]
         if n_close is not None and n_open > 0.0:
-            nifty_open_atr = ((float(n_close) - n_open) * sgn) / max(n_atr, EPS)
-            nifty_prev_atr = ((float(n_close) - n_pclose) * sgn) / max(n_atr, EPS)
+            n_sgn = (-1 if opt_directional_side == "SHORT" else 1) if is_option_contract else sgn
+            n_is_long = (n_sgn == 1)
+            nifty_open_atr = ((float(n_close) - n_open) * n_sgn) / max(n_atr, EPS)
+            nifty_prev_atr = ((float(n_close) - n_pclose) * n_sgn) / max(n_atr, EPS)
             rrs_intra = stock_open_atr - nifty_open_atr
             rrs_day = stock_prev_atr - nifty_prev_atr
             rrs = round(max(rrs_intra, 0.5 * (rrs_intra + rrs_day)) if rrs_day > 0.0 else 0.5 * (rrs_intra + rrs_day), 2)
             # Check resilience on NIFTY pullback
             prior_n = [float(n_bars[k]) for k in sorted(n_bars.keys()) if k <= m_close]
             if len(prior_n) >= 3:
-                n_peak = max(prior_n) if side == "LONG" else min(prior_n)
-                n_pull = ((n_peak - float(n_close)) / max(n_peak, EPS)) if side == "LONG" else ((float(n_close) - n_peak) / max(n_peak, EPS))
+                n_peak = max(prior_n) if n_is_long else min(prior_n)
+                n_pull = ((n_peak - float(n_close)) / max(n_peak, EPS)) if n_is_long else ((float(n_close) - n_peak) / max(n_peak, EPS))
                 if n_pull >= 0.0020:
                     nifty_dipped_resilient = cur_vw_ok and (pos_range >= 0.50)
 
@@ -2183,6 +2186,21 @@ def evaluate_9pillar_scorecard(
     bar_dir_ok = ((cur_c >= cur_o) if side == "LONG" else (cur_c <= cur_o))
     s4_5 = cur_vw_ok and (bar_dir_ok or (state in ("ACTIVE", "IN_TREND", "TRAIL_EXIT", "EOD_EXIT")))
     s4_5_det = "Right-Side VWAP" if s4_5 else ("Below/Against VWAP" if not cur_vw_ok else "Pause Bar (No Resumption)")
+    if is_option_contract and state == "PENDING":
+        dist_to_trig_pct = ((entry_px - cur_c) / max(cur_c, EPS)) * 100.0 if entry_px > 0.0 else 0.0
+        d1_tail = (day_1m_causal or [])[-2:]
+        dump_1m = (
+            len(d1_tail) >= 2
+            and float(d1_tail[-1]["c"]) < float(d1_tail[-2]["c"])
+            and orb_high > 0.0
+            and cur_c < orb_high * 0.96
+        )
+        if dist_to_trig_pct > 4.0:
+            s4_5 = False
+            s4_5_det = f"Too Far From Trig +{dist_to_trig_pct:.1f}%"
+        elif dump_1m:
+            s4_5 = False
+            s4_5_det = "Rejecting Off ORB High"
 
     p4 = _build_pillar_result(4, "Entry Timing Precision", "Entry Timing", [
         {"id": "S4.1", "name": "VWAP Disparity / Exhaustion", "pass": bool(s4_1), "detail": f"{vw_disp_atr:.1f}x 5mATR ({vw_disp_pct:.2f}%){' · ATR Exhausted' if atr_exhausted else ''}"},
@@ -2281,7 +2299,22 @@ def evaluate_9pillar_scorecard(
         s6_1 = False
     # S6.2 Sector Pack-Move (Top-3 leading for LONG / Bottom-3 lagging for SHORT, or sector peers >= 55% aligned)
     s_info = sec_stats.get(sector)
-    if s_info and s_info.get("count", 0) >= 2:
+    if is_option_contract and isinstance(underlying_eval, dict):
+        u_sym = str(underlying_eval.get("symbol") or "INDEX")
+        u_side = str(underlying_eval.get("side") or "")
+        u_p10 = int(underlying_eval.get("pillars_good_10") or 0)
+        u_tot50 = int(underlying_eval.get("pillar_total_50") or 0)
+        u_ltp = float(underlying_eval.get("ltp") or 0.0)
+        u_vw = float(underlying_eval.get("vwap") or 0.0)
+        u_vw_ok = True if (u_vw <= 0.0 or u_ltp <= 0.0) else ((u_ltp >= u_vw) if reg_side == "LONG" else (u_ltp <= u_vw))
+        s6_2 = (u_side == reg_side) and u_vw_ok and (u_p10 >= 7 or u_tot50 >= 38)
+        if s6_2:
+            s6_2_det = f"{u_sym} Spot {u_p10}/10 ({u_tot50}/50) Aligned"
+        elif (u_side != reg_side) or (not u_vw_ok):
+            s6_2_det = f"{u_sym} Spot Diverged vs {reg_side}"
+        else:
+            s6_2_det = f"{u_sym} Spot Weak {u_p10}/10 ({u_tot50}/50)"
+    elif s_info and s_info.get("count", 0) >= 2:
         if side == "LONG":
             s6_2 = (sector in top_secs) or (float(s_info.get("green_pct") or 0.0) >= 55.0 and float(s_info.get("avg_chg_pct") or 0.0) >= 0.0)
             s6_2_det = f"{sector} {s_info['avg_chg_pct']:+.2f}% ({s_info['green_pct']:.0f}% Grn)"
@@ -2296,7 +2329,11 @@ def evaluate_9pillar_scorecard(
     # S6.4 Cross-Sectional Dispersion Active (σ_XS >= 0.90% OR clear trend ER >= 0.38)
     s6_4 = (disp_pct >= 0.90) or (nifty_er >= 0.38)
     # S6.5 Top Sector Leader (#1–#2 Only)
-    if s_info and s_info.get("count", 0) >= 2:
+    if is_option_contract and isinstance(underlying_eval, dict):
+        u_sym = str(underlying_eval.get("symbol") or "INDEX")
+        s6_5 = bool(underlying_eval.get("is_leading_index"))
+        s6_5_det = f"Lead Index ({u_sym})" if s6_5 else f"Non-Lead Index ({u_sym})"
+    elif s_info and s_info.get("count", 0) >= 2:
         lead_list = s_info.get("long_leaders" if side == "LONG" else "short_leaders") or []
         s6_5 = (symbol in lead_list) or (rrs >= 0.85)
         s6_5_det = f"#{lead_list.index(symbol)+1} in {sector}" if symbol in lead_list else f"Follower in {sector}"
@@ -2620,7 +2657,10 @@ def apply_portfolio_pillar8_and_rank(
         sc = r.get("scorecard_10p") or r.get("scorecard_9p")
         if not isinstance(sc, dict) or not sc.get("pillars"):
             continue
-        sec = str(r.get("sector") or get_stock_sector(r.get("symbol", "")))
+        if r.get("is_option_strike"):
+            sec = f"{r.get('underlying_symbol') or 'INDEX'} {r.get('opt_type') or 'OPT'}"
+        else:
+            sec = str(r.get("sector") or get_stock_sector(r.get("symbol", "")))
         side = str(r.get("side") or "LONG")
         st = str(r.get("status") or "")
         is_live_open = st in ("ACTIVE", "IN_TREND")
@@ -2629,7 +2669,7 @@ def apply_portfolio_pillar8_and_rank(
         # S8.1 Max-1-Per-Sector (open trades claim slots first; pending only checks sector overlap)
         sec_rank = used_sectors.get(sec, 0) + 1
         used_sectors[sec] = sec_rank
-        s8_1 = (sec_rank == 1) or (sec == "INDEX")
+        s8_1 = (sec_rank == 1) if r.get("is_option_strike") else ((sec_rank == 1) or (sec == "INDEX"))
         s8_1_det = f"#1 in {sec}" if s8_1 else f"Dup #{sec_rank} in {sec} (Correlated)"
 
         # S8.2 Portfolio Heat <= 3% & Max-3 Same-Direction
@@ -2826,6 +2866,7 @@ def evaluate_symbol_session(
     friction_pct: float = DEFAULT_FRICTION_PCT,
     expiry_choice: str = "",
     option_strike_meta=None,
+    underlying_eval=None,
 ):
     """
     Evaluate ONE symbol on ONE trading session using 100% strictly causal bars (zero lookahead!).
@@ -3652,6 +3693,7 @@ def evaluate_symbol_session(
         is_option_contract=is_opt_strike,
         opt_directional_side=opt_dir_side,
         underlying_atr_pct=u_atr_pct,
+        underlying_eval=underlying_eval,
     )
 
     # Composite Institutional Quality Score (powered directly by 10-Pillar 50-Point Scorecard!)
@@ -5006,6 +5048,60 @@ def _fetch_symbol_bundle(target, from_1m: date, to_d: date, include_intraday: bo
     return target["symbol"], b1m, daily_ctx, target
 
 
+INDEX_BREADTH_BELLWETHERS = (
+    "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY", "TCS", "SBIN",
+    "AXISBANK", "KOTAKBANK", "LT", "BHARTIARTL", "ITC", "M&M",
+)
+
+
+def _fetch_index_breadth_rows(stock_targets, from_1m: date, to_d: date, used_sess_ref: str,
+                              include_intraday: bool, cutoff_dt, max_workers: int = 8):
+    """Fetch a fast 12-stock NIFTY/BANKNIFTY bellwether basket for real NSE breadth in INDEX_OPTIONS mode."""
+    want = set(INDEX_BREADTH_BELLWETHERS)
+    picked = [t for t in (stock_targets or []) if str(t.get("symbol") or "").upper() in want]
+    if not picked:
+        return []
+
+    def _one_bw(t):
+        b1m = fetch_upstox_candles(
+            t["instrument_key"], "1minute", from_1m, to_d,
+            include_intraday=include_intraday, cutoff_dt=cutoff_dt,
+        )
+        if not b1m:
+            return None
+        if cutoff_dt is not None:
+            cut_m = cutoff_dt.hour * 60 + cutoff_dt.minute
+            b1m = [b for b in b1m if (b["sess"] < used_sess_ref) or (b["sess"] == used_sess_ref and int(b["min"]) <= cut_m)]
+        day_b = [b for b in b1m if b["sess"] == used_sess_ref]
+        if not day_b:
+            return None
+        prior_b = [b for b in b1m if b["sess"] < used_sess_ref]
+        prev_c = float(prior_b[-1]["c"]) if prior_b else float(day_b[0]["o"])
+        ltp = float(day_b[-1]["c"])
+        pv = sum(((float(b["h"]) + float(b["l"]) + float(b["c"])) / 3.0) * float(b["v"] or 0.0) for b in day_b)
+        tv = sum(float(b["v"] or 0.0) for b in day_b)
+        vwap = (pv / tv) if tv > 0.0 else ltp
+        turn_cr = sum(float(b["c"]) * float(b["v"] or 0.0) for b in day_b) / 1e7
+        chg_pct = ((ltp - prev_c) / max(prev_c, EPS)) * 100.0 if prev_c > 0.0 else 0.0
+        sym = str(t.get("symbol") or "")
+        return {
+            "symbol": sym,
+            "sector": str(t.get("sector") or get_stock_sector(sym)),
+            "ltp": round(ltp, 2),
+            "vwap": round(vwap, 2),
+            "day_chg_pct": round(chg_pct, 2),
+            "turnover_cr": round(turn_cr, 2),
+            "rvol": 1.0,
+        }
+
+    out = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(picked))) as ex_bw:
+        for row in ex_bw.map(_one_bw, picked):
+            if row:
+                out.append(row)
+    return out
+
+
 def run_live_scan(args):
     if not get_upstox_token():
         print(f"[System 7] [ERROR] Set {ENV_UPSTOX_TOKEN} (or {ENV_FALLBACK_TOKEN}) before running live scan.")
@@ -5098,7 +5194,18 @@ def run_live_scan(args):
                 continue
 
     # Compute live F&O Breadth, Rupee-Vol Breadth, Dispersion σ_XS & Sector Pack Ranking!
-    regime_ctx = compute_market_regime(results, nifty_ctx, used_sess_ref)
+    regime_source = results
+    if args.mode == "INDEX_OPTIONS" and univ.get("stocks"):
+        try:
+            bw_rows = _fetch_index_breadth_rows(
+                univ["stocks"], from_1m, target_d, used_sess_ref, inc_intra, cutoff_dt,
+                max_workers=min(args.workers, 12),
+            )
+            if len(bw_rows) >= 4:
+                regime_source = bw_rows
+        except Exception:
+            regime_source = results
+    regime_ctx = compute_market_regime(regime_source, nifty_ctx, used_sess_ref)
     print(
         f"[System 7 v3] Scanned {len(results)}/{len(targets)} symbols in {time.time() - t0:.1f}s | "
         f"Regime: {regime_ctx['regime_bias']} ({regime_ctx['breadth_vwap_pct']:.1f}% >VWAP · σ_XS {regime_ctx['dispersion_pct']:.2f}%).",
@@ -5181,6 +5288,30 @@ def run_live_scan(args):
         exp_summaries = []
         all_avail_exps = []
         idx_candidates = selected if selected else [r for r in results if r and float(r.get("ltp") or 0.0) > 0.0]
+        # Rank leading directional indices for S6.5 (requires >= 0.25% move + VWAP alignment)
+        lead_long_syms = {
+            ir["symbol"] for ir in sorted(
+                [x for x in idx_candidates if float(x.get("day_chg_pct") or 0.0) >= 0.25 and (float(x.get("vwap") or 0.0) <= 0.0 or float(x.get("ltp") or 0.0) >= float(x.get("vwap") or 0.0))],
+                key=lambda x: float(x.get("day_chg_pct") or 0.0),
+                reverse=True,
+            )[:2]
+        }
+        lead_short_syms = {
+            ir["symbol"] for ir in sorted(
+                [x for x in idx_candidates if float(x.get("day_chg_pct") or 0.0) <= -0.25 and (float(x.get("vwap") or 0.0) <= 0.0 or float(x.get("ltp") or 0.0) <= float(x.get("vwap") or 0.0))],
+                key=lambda x: float(x.get("day_chg_pct") or 0.0),
+            )[:2]
+        }
+        idx_eval_by_sym = {}
+        for ir in idx_candidates:
+            isym_k = str(ir.get("symbol") or "")
+            iside_k = str(ir.get("side") or "")
+            ir["is_leading_index"] = (
+                (isym_k in lead_long_syms and iside_k == "LONG")
+                or (isym_k in lead_short_syms and iside_k == "SHORT")
+            )
+            idx_eval_by_sym[isym_k] = ir
+
         target_by_sym = {t["symbol"]: t for t in targets}
         for ir in idx_candidates:
             isym = ir.get("symbol")
@@ -5216,9 +5347,15 @@ def run_live_scan(args):
                             continue
                         ssym, sb1m, sdctx, smeta = sres
                         sess_av = sorted({b["sess"] for b in sb1m})
-                        s_use_sess = target_d.strftime("%Y-%m-%d")
+                        # Fix #1: NEVER fall back to yesterday's session when a strike has no live bars today!
+                        s_use_sess = used_sess_ref
                         if s_use_sess not in sess_av:
-                            s_use_sess = sess_av[-1]
+                            continue
+                        if cutoff_dt is not None:
+                            cut_m = cutoff_dt.hour * 60 + cutoff_dt.minute
+                            sb1m = [b for b in sb1m if (b["sess"] < s_use_sess) or (b["sess"] == s_use_sess and int(b["min"]) <= cut_m)]
+                        if len([b for b in sb1m if b["sess"] == s_use_sess]) < 5:
+                            continue
                         usym = str(smeta.get("underlying_symbol") or "")
                         sev = evaluate_symbol_session(
                             ssym, sb1m, s_use_sess, mode="INDEX_OPTIONS", orb_min=args.orb_min,
@@ -5233,6 +5370,7 @@ def run_live_scan(args):
                             allow_trap_reversal=args.allow_trap_reversal,
                             min_pillar_score=min_p_score, friction_pct=friction_pct,
                             expiry_choice=expiry_choice, option_strike_meta=smeta,
+                            underlying_eval=idx_eval_by_sym.get(usym),
                         )
                         if sev and sev.get("qualified"):
                             strike_rows.append(sev)
@@ -5271,6 +5409,7 @@ def run_live_scan(args):
                         allow_trap_reversal=args.allow_trap_reversal,
                         min_pillar_score=min_p_score, friction_pct=friction_pct,
                         expiry_choice=expiry_choice, option_strike_meta=smeta,
+                        underlying_eval=idx_eval_by_sym.get(usym),
                     )
                     out_s = upd or srow
                     if oq and not out_s.get("opt_quote"):
@@ -5279,6 +5418,38 @@ def run_live_scan(args):
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, max(1, len(enrich_uids)))) as ex_sq:
                     strike_rows = list(ex_sq.map(_enrich_strike, strike_rows))
+
+            # Fix #3: Drop illiquid ghost strikes (< Rs 1.0 Cr turnover or failed live spread/OI) & counter-trend PENDING strikes
+            if strike_rows:
+                liq_rows = [
+                    r for r in strike_rows
+                    if (
+                        (isinstance(r.get("opt_quote"), dict) and float(r["opt_quote"].get("opt_ltp") or 0.0) > 0.0 and bool(r["opt_quote"].get("liquid_ok", True)))
+                        or (not (isinstance(r.get("opt_quote"), dict) and float(r["opt_quote"].get("opt_ltp") or 0.0) > 0.0) and float(r.get("turnover_cr") or 0.0) >= 1.0)
+                    )
+                ]
+                if liq_rows:
+                    strike_rows = liq_rows
+
+                def _strike_dir_ok(sr):
+                    if sr.get("status") in ("ACTIVE", "IN_TREND"):
+                        return True
+                    uev = idx_eval_by_sym.get(str(sr.get("underlying_symbol") or ""))
+                    if not isinstance(uev, dict):
+                        return True
+                    u_side = str(uev.get("side") or "")
+                    u_ltp = float(uev.get("ltp") or 0.0)
+                    u_vw = float(uev.get("vwap") or 0.0)
+                    otype = str(sr.get("opt_type") or "")
+                    if u_side == "LONG" and u_vw > 0.0 and u_ltp > u_vw and otype == "PE":
+                        return False
+                    if u_side == "SHORT" and u_vw > 0.0 and u_ltp < u_vw and otype == "CE":
+                        return False
+                    return True
+
+                dir_rows = [r for r in strike_rows if _strike_dir_ok(r)]
+                if dir_rows:
+                    strike_rows = dir_rows
 
             if strike_rows and args.strategy != "classic":
                 strike_rows = apply_portfolio_pillar8_and_rank(
