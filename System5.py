@@ -10032,6 +10032,318 @@ def rank_volpace_range_fuel_candidates(rows):
     return ranked, all_rows
 
 
+# ==============================================================================
+# 6C. ADDITIVE 09:38 ROOMLEFT x SUSTAINEDVOL SCORING (SEPARATE BOTTOM TABLE)
+#     Score = (max20 + RoomLeft) * SustainedVol
+#     Strictly additive: does NOT alter any existing VolPace or legacy logic.
+# ==============================================================================
+def compute_max20_range_pct(daily_bars, target_sess: str,
+                            lookback_days: int = VOLPACE_LOOKBACK_DAYS) -> float:
+    """
+    Strictly causal prior-session max daily range % (< target_sess):
+      max20 = max((H - L) / O * 100) over the last `lookback_days` completed sessions.
+    """
+    if not daily_bars or not target_sess:
+        return 0.0
+    prior = sorted(
+        [b for b in daily_bars if str(b.get("sess") or "") < str(target_sess)],
+        key=lambda b: str(b["sess"]),
+    )
+    if not prior:
+        return 0.0
+    win = prior[-max(1, int(lookback_days or VOLPACE_LOOKBACK_DAYS)):]
+    rng_pcts = [
+        ((float(b["h"]) - float(b["l"])) / float(b["o"])) * 100.0
+        for b in win
+        if float(b.get("o") or 0.0) > 0.0 and float(b.get("h") or 0.0) >= float(b.get("l") or 0.0)
+    ]
+    return max(rng_pcts) if rng_pcts else 0.0
+
+
+def evaluate_room_susvol_stock(
+    symbol: str,
+    bars_1m,
+    target_sess: str,
+    max20_pct: float,
+    target_meta=None,
+    *,
+    cutoff_bar_min: int = VOLPACE_C38_MAX_BAR_MIN,
+):
+    """
+    Strictly causal 09:15..cutoff evaluator for:
+      RoomLeft     = max20 - rng_0938
+      SustainedVol = (count of 1m bars with Vol > avg 1m Vol over window) / N_bars
+      Score        = (max20 + RoomLeft) * SustainedVol
+    """
+    m20 = float(max20_pct or 0.0)
+    if m20 <= 0.0 or not bars_1m or not target_sess:
+        return None
+    day_all = sorted(
+        [
+            b for b in bars_1m
+            if str(b.get("sess") or "") == str(target_sess)
+            and SESSION_OPEN_MIN <= int(b.get("min") or -1) < SESSION_CLOSE_MIN
+        ],
+        key=lambda b: int(b["min"]),
+    )
+    if not day_all:
+        return None
+    eff_cut = int(cutoff_bar_min)
+    win = [b for b in day_all if int(b["min"]) <= eff_cut]
+    if not win:
+        return None
+    o0 = float(win[0]["o"])
+    if o0 <= 0.0:
+        return None
+    c_cut = float(win[-1]["c"])
+    hi = max(float(b["h"]) for b in win)
+    lo = min(float(b["l"]) for b in win)
+    rng_pct = ((hi - lo) / o0) * 100.0
+    room_left_pct = m20 - rng_pct
+    vols = [float(b.get("v") or 0.0) for b in win]
+    avg_vol = sum(vols) / float(len(vols))
+    above_avg_cnt = sum(1 for v in vols if v > avg_vol)
+    sustained_vol = above_avg_cnt / float(len(vols))
+    score = (m20 + room_left_pct) * sustained_vol
+    chg_pct = ((c_cut - o0) / o0) * 100.0
+
+    # Informational post-cutoff tracking (never alters 09:38 Score or ranking)
+    ltp = float(day_all[-1]["c"])
+    ltp_min = int(day_all[-1]["min"])
+    post_bars = [b for b in day_all if int(b["min"]) > eff_cut]
+    post_ret_pct = ((ltp - c_cut) / max(c_cut, EPS)) * 100.0
+
+    sec = (
+        str(target_meta.get("sector"))
+        if isinstance(target_meta, dict) and target_meta.get("sector")
+        else get_stock_sector(symbol)
+    )
+    return {
+        "symbol": str(symbol),
+        "sector": sec,
+        "sess": str(target_sess),
+        "score": round(score, 2),
+        "max20_pct": round(m20, 2),
+        "rng_pct": round(rng_pct, 2),
+        "room_left_pct": round(room_left_pct, 2),
+        "sustained_vol_pct": round(sustained_vol * 100.0, 1),
+        "above_avg_bars": int(above_avg_cnt),
+        "total_bars": int(len(vols)),
+        "chg_pct": round(chg_pct, 2),
+        "open_px": round(o0, 2),
+        "entry_px": round(c_cut, 2),
+        "ltp": round(ltp, 2),
+        "ltp_time": _fmt_min(ltp_min),
+        "post_ret_pct": round(post_ret_pct, 2),
+        "_has_post_bars": bool(post_bars),
+        "_score_raw": float(score),
+        "_max20_raw": float(m20),
+        "_room_left_raw": float(room_left_pct),
+        "_susvol_raw": float(sustained_vol),
+    }
+
+
+def rank_room_susvol_candidates(rows):
+    """
+    Rank stocks descending by Score = (max20 + RoomLeft) * SustainedVol.
+    """
+    valid = [r for r in (rows or []) if isinstance(r, dict)]
+    valid.sort(
+        key=lambda r: (
+            -float(r.get("_score_raw") if r.get("_score_raw") is not None else r.get("score") or 0.0),
+            -float(r.get("_max20_raw") if r.get("_max20_raw") is not None else r.get("max20_pct") or 0.0),
+            -float(r.get("_room_left_raw") if r.get("_room_left_raw") is not None else r.get("room_left_pct") or 0.0),
+            -float(r.get("_susvol_raw") if r.get("_susvol_raw") is not None else (float(r.get("sustained_vol_pct") or 0.0) / 100.0)),
+            str(r.get("symbol") or ""),
+        )
+    )
+    ranked = []
+    for idx, r in enumerate(valid, 1):
+        rr = dict(r)
+        rr["rank"] = idx
+        rr["is_top1"] = (idx == 1)
+        ranked.append(rr)
+    return ranked
+
+
+def _fetch_max20_pct_for_target(
+    target,
+    target_d: date,
+    baseline_symbols: dict = None,
+    lookback_days: int = VOLPACE_LOOKBACK_DAYS,
+):
+    """
+    Additive helper: fetch strictly prior N-day max daily range % (< target_sess)
+    without modifying _fetch_volpace_stock_data or baseline cache schema.
+    """
+    sym = str(target.get("symbol") or "").strip().upper()
+    ikey = str(target.get("instrument_key") or "").strip()
+    if not sym or not ikey:
+        return None
+    target_sess = target_d.strftime("%Y-%m-%d")
+    eff_lb = max(1, int(lookback_days or VOLPACE_LOOKBACK_DAYS))
+
+    base_rec = (baseline_symbols or {}).get(ikey) if isinstance(baseline_symbols, dict) else None
+    if eff_lb == VOLPACE_LOOKBACK_DAYS and isinstance(base_rec, dict):
+        dctx = base_rec.get("daily_ctx") or {}
+        cand = dctx.get(target_sess) or dctx.get("__LATEST__")
+        if (
+            isinstance(cand, dict)
+            and float(cand.get("max20_pct") or 0.0) > 0.0
+            and (not cand.get("prev_sess") or str(cand.get("prev_sess")) < target_sess)
+        ):
+            return sym, float(cand["max20_pct"])
+
+    from_daily = target_d - timedelta(days=max(55, eff_lb * 3))
+    to_daily = target_d - timedelta(days=1)
+    bdaily = fetch_upstox_candles(
+        ikey, "day", from_daily, to_daily, include_intraday=False, allow_public=True,
+    )
+    m20 = compute_max20_range_pct(bdaily, target_sess, lookback_days=eff_lb)
+    if m20 <= 0.0:
+        return None
+    return sym, m20
+
+
+def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, params=None, top_n: int = 15) -> str:
+    """
+    Render a separate dark-themed HTML table for RoomLeft x SustainedVol at the bottom of the email.
+    """
+    vp = dict(_volpace_param_defaults(), **(params or {}))
+    shown = list((room_susvol_ranked or [])[:max(1, int(top_n or 15))])
+    cut_lbl = html_lib.escape(vp["cutoff_time"])
+    lb = int(vp["lookback_days"])
+    has_post = any(r.get("_has_post_bars") for r in shown)
+    if not shown:
+        return (
+            f"\n    <div style='margin-top:22px;padding-top:16px;border-top:1px solid #334155;'>"
+            f"\n      <div style='font-size:16px;font-weight:800;color:#f8fafc;margin-bottom:4px;'>"
+            f"RoomLeft &times; SustainedVol Score &middot; {cut_lbl} IST (Top {int(top_n or 15)})</div>"
+            f"\n      <p class='empty'>No stocks evaluated for RoomLeft &times; SustainedVol at {cut_lbl} IST.</p>"
+            f"\n    </div>"
+        )
+    rows_html = []
+    for r in shown:
+        row_cls = "top1-row" if r.get("is_top1") else ""
+        room_cls = "pos" if float(r.get("room_left_pct") or 0.0) >= 0.0 else "neg"
+        chg_cls = "pos" if float(r.get("chg_pct") or 0.0) >= 0.0 else "neg"
+        extra_td = (
+            f"<td>{r['ltp']:.2f}</td><td class='{'pos' if float(r.get('post_ret_pct') or 0.0) >= 0.0 else 'neg'}'>{r['post_ret_pct']:+.2f}%</td>"
+            if has_post
+            else ""
+        )
+        rows_html.append(
+            f"<tr class='{row_cls}'>"
+            f"<td><b>#{r['rank']}</b></td>"
+            f"<td><b>{html_lib.escape(r['symbol'])}</b></td>"
+            f"<td>{html_lib.escape(r['sector'])}</td>"
+            f"<td class='vp'><b>{r['score']:.2f}</b></td>"
+            f"<td>{r['max20_pct']:.2f}%</td>"
+            f"<td>{r['rng_pct']:.2f}%</td>"
+            f"<td class='{room_cls}'>{r['room_left_pct']:+.2f}%</td>"
+            f"<td>{r['sustained_vol_pct']:.1f}%</td>"
+            f"<td class='{chg_cls}'>{r['chg_pct']:+.2f}%</td>"
+            f"<td><b>{r['entry_px']:.2f}</b></td>"
+            f"{extra_td}"
+            f"</tr>"
+        )
+    extra_th = f"<th>LTP</th><th>Post-{cut_lbl}</th>" if has_post else ""
+    return f"""
+    <div style="margin-top:22px;padding-top:16px;border-top:1px solid #334155;">
+      <div style="font-size:16px;font-weight:800;color:#f8fafc;margin-bottom:4px;">RoomLeft &times; SustainedVol Score &middot; {cut_lbl} IST (Top {len(shown)} of {total_scanned})</div>
+      <div style="font-size:12px;color:#93c5fd;margin-bottom:10px;">
+        Formula: Score = (Max{lb} + RoomLeft) &times; SustainedVol &nbsp;|&nbsp;
+        RoomLeft = Max{lb} &minus; Rng(09:15&ndash;{cut_lbl}) &nbsp;|&nbsp;
+        SustainedVol = bars with Vol &gt; avg bar Vol &divide; N &nbsp;|&nbsp;
+        Ranked DESC (strictly causal, #1 highlighted)
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>#</th><th>Symbol</th><th>Sector</th><th>Score</th><th>Max{lb}%</th>
+            <th>Rng%</th><th>RoomLeft%</th><th>SusVol%</th><th>Chg%</th><th>Entry@{cut_lbl}</th>{extra_th}
+          </tr>
+        </thead>
+        <tbody>{"".join(rows_html)}</tbody>
+      </table>
+    </div>"""
+
+
+def format_room_susvol_text_section(room_susvol_ranked, total_scanned: int, params=None, top_n: int = 15) -> str:
+    """
+    Plain-text bottom section for RoomLeft x SustainedVol email body.
+    """
+    vp = dict(_volpace_param_defaults(), **(params or {}))
+    shown = list((room_susvol_ranked or [])[:max(1, int(top_n or 15))])
+    lb = int(vp["lookback_days"])
+    lines = [
+        "",
+        "-" * 88,
+        f"ROOMLEFT x SUSTAINEDVOL SCORE ({vp['cutoff_time']} IST) | Top {len(shown)} of {total_scanned}",
+        f"Formula: Score = (Max{lb} + RoomLeft) * SustainedVol | RoomLeft = Max{lb} - Rng | SusVol = bars Vol>avg / N",
+    ]
+    if not shown:
+        lines.append(f"  No stocks evaluated for RoomLeft x SustainedVol at {vp['cutoff_time']} IST.")
+        return "\n".join(lines)
+    for r in shown:
+        post_part = f" | LTP {r['ltp']:.2f} ({r['post_ret_pct']:+.2f}%)" if r.get("_has_post_bars") else ""
+        lines.append(
+            f"  #{r['rank']:<2} {r['symbol']:<12} | Score {r['score']:6.2f} | Max{lb} {r['max20_pct']:5.2f}% | "
+            f"Rng {r['rng_pct']:5.2f}% | Room {r['room_left_pct']:+6.2f}% | SusVol {r['sustained_vol_pct']:5.1f}% | "
+            f"Chg {r['chg_pct']:+6.2f}% | Ent {r['entry_px']:.2f}{post_part}"
+        )
+    return "\n".join(lines)
+
+
+def print_room_susvol_report(room_susvol_ranked, total_scanned: int, snap_label: str, params=None, top_n: int = 15):
+    """
+    Console bottom section for RoomLeft x SustainedVol (leaves existing console report untouched).
+    """
+    vp = dict(_volpace_param_defaults(), **(params or {}))
+    shown = list((room_susvol_ranked or [])[:max(1, int(top_n or 15))])
+    lb = int(vp["lookback_days"])
+    sep = "=" * 96
+    print(sep)
+    print(f"ROOMLEFT x SUSTAINEDVOL SCORE ({vp['cutoff_time']} IST) | {snap_label} | Top {len(shown)} of {total_scanned}")
+    print(
+        f"Formula: Score = (Max{lb} + RoomLeft) * SustainedVol | "
+        f"RoomLeft = Max{lb} - Rng(09:15-{vp['cutoff_time']}) | SusVol = bars(Vol > avg)/N | Sort: Score DESC"
+    )
+    print(sep)
+    if not shown:
+        print(f"  No stocks evaluated for RoomLeft x SustainedVol at {vp['cutoff_time']} IST.")
+        print(sep + "\n")
+        return
+    has_post = any(r.get("_has_post_bars") for r in shown)
+    if has_post:
+        print(
+            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<11} {'SCORE':>7} {'MAX' + str(lb) + '%':>7} {'RNG%':>6} "
+            f"{'ROOM%':>7} {'SUSVOL':>7} {'CHG%':>7} {'ENTRY':>9} {'LTP':>9} {'POST':>8}"
+        )
+        for r in shown:
+            mark = "*" if r.get("is_top1") else " "
+            print(
+                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:11]:<11} "
+                f"{r['score']:7.2f} {r['max20_pct']:6.2f}% {r['rng_pct']:5.2f}% "
+                f"{r['room_left_pct']:+6.2f}% {r['sustained_vol_pct']:6.1f}% "
+                f"{r['chg_pct']:+6.2f}% {r['entry_px']:9.2f} {r['ltp']:9.2f} {r['post_ret_pct']:+7.2f}%"
+            )
+    else:
+        print(
+            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<11} {'SCORE':>7} {'MAX' + str(lb) + '%':>7} {'RNG%':>6} "
+            f"{'ROOM%':>7} {'SUSVOL':>7} {'CHG%':>7} {'ENTRY':>9} {'OPEN':>9}"
+        )
+        for r in shown:
+            mark = "*" if r.get("is_top1") else " "
+            print(
+                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:11]:<11} "
+                f"{r['score']:7.2f} {r['max20_pct']:6.2f}% {r['rng_pct']:5.2f}% "
+                f"{r['room_left_pct']:+6.2f}% {r['sustained_vol_pct']:6.1f}% "
+                f"{r['chg_pct']:+6.2f}% {r['entry_px']:9.2f} {r['open_px']:9.2f}"
+            )
+    print(sep + "\n")
+
+
 def _fetch_volpace_stock_data(
     target,
     target_d: date,
@@ -10283,7 +10595,7 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
     print(sep + "\n")
 
 
-def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, backtest_summary: dict = None, params=None) -> str:
+def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, backtest_summary: dict = None, params=None, room_susvol_ranked=None) -> str:
     vp = dict(_volpace_param_defaults(), **(params or {}))
     has_post = any(r.get("_has_post_bars") for r in (ranked or []))
     if ranked:
@@ -10366,6 +10678,12 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
           <pre>{html_lib.escape(backtest_summary['text'])}</pre>
         </div>"""
 
+    room_susvol_html = (
+        build_room_susvol_html_section(room_susvol_ranked, total_scanned, params=vp)
+        if room_susvol_ranked is not None
+        else ""
+    )
+
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -10413,6 +10731,7 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
     <div class="rules">
       Rules: Strictly causal 09:15-{html_lib.escape(vp['cutoff_time'])} window (bars &lt; {html_lib.escape(vp['cutoff_time'])}). Gate 1: |Gap%| &lt;= {vp['max_abs_gap_pct']:.2f}%, Close@{html_lib.escape(vp['c35_time'])} &gt; Open &amp; Close@{html_lib.escape(vp['cutoff_time'])} &gt; Open. Gate 2: RangeFuelLeft% &gt; {vp['min_range_fuel_pct']:.1f}% vs {vp['lookback_days']}-day ADR. Ranked descending by VolPace% (MorningVol / {vp['lookback_days']}-day Avg Daily Vol).
     </div>
+    {room_susvol_html}
   </div>
 </body>
 </html>"""
@@ -10464,7 +10783,7 @@ def send_volpace_telegram(ranked, total_scanned: int, snap_label: str, params=No
     return False
 
 
-def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: str, always_send: bool = True, params=None) -> bool:
+def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: str, always_send: bool = True, params=None, room_susvol_ranked=None) -> bool:
     vp = dict(_volpace_param_defaults(), **(params or {}))
     if (not always_send) and (not ranked):
         print("[VolPace Email] Skipped: 0 qualifiers.", flush=True)
@@ -10509,6 +10828,9 @@ def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: st
             )
     else:
         lines.append(f"STAND ASIDE TODAY — 0 qualifying stocks matched at {vp['cutoff_time']} IST.")
+
+    if room_susvol_ranked is not None:
+        lines.append(format_room_susvol_text_section(room_susvol_ranked, total_scanned, params=vp))
 
     msg = EmailMessage()
     msg["Subject"] = subj
@@ -10666,6 +10988,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
         )
 
     all_rows = []
+    rs_inputs = {}
     workers = max(4, min(int(getattr(args, "workers", DEFAULT_WORKERS) or VOLPACE_CANDLE_FETCH_WORKERS), 20, max(1, len(targets))))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         futs = [
@@ -10678,6 +11001,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 if not res:
                     continue
                 sym, b1m, pstats, tmeta = res
+                rs_inputs[sym] = (b1m, tmeta)
                 ev = evaluate_volpace_range_fuel_stock(
                     sym,
                     b1m,
@@ -10701,7 +11025,48 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
     )
     print_volpace_range_fuel_report(ranked, len(all_rows), snap_label, all_rows=all_rows, params=vp)
 
-    html_doc = build_volpace_range_fuel_html(ranked, len(all_rows), snap_label, params=vp)
+    # Additive RoomLeft x SustainedVol table (isolated so existing logic can never be affected)
+    room_susvol_ranked = None
+    try:
+        max20_map = {}
+        rs_targets = [rs_inputs[s][1] for s in rs_inputs]
+        if rs_targets:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as rs_ex:
+                rs_futs = [
+                    rs_ex.submit(_fetch_max20_pct_for_target, t, target_d, baseline_symbols, vp["lookback_days"])
+                    for t in rs_targets
+                ]
+                for rf in concurrent.futures.as_completed(rs_futs):
+                    try:
+                        rres = rf.result()
+                        if rres:
+                            max20_map[rres[0]] = rres[1]
+                    except Exception:
+                        continue
+        rs_rows = []
+        for sym, (b1m, tmeta) in rs_inputs.items():
+            m20 = max20_map.get(sym, 0.0)
+            if m20 <= 0.0:
+                continue
+            r_ev = evaluate_room_susvol_stock(
+                sym,
+                b1m,
+                target_date_str,
+                m20,
+                target_meta=tmeta,
+                cutoff_bar_min=eval_cutoff_bar_min,
+            )
+            if r_ev:
+                rs_rows.append(r_ev)
+        room_susvol_ranked = rank_room_susvol_candidates(rs_rows)
+        print_room_susvol_report(room_susvol_ranked, len(room_susvol_ranked), snap_label, params=vp)
+    except Exception as _rs_err:
+        print(f"[RoomLeft x SusVol] [warn] Skipped additive table ({_rs_err})", flush=True)
+        room_susvol_ranked = None
+
+    html_doc = build_volpace_range_fuel_html(
+        ranked, len(all_rows), snap_label, params=vp, room_susvol_ranked=room_susvol_ranked,
+    )
     if getattr(args, "save_html", True):
         out_path = getattr(args, "html_out", "") or "System7_v3_VolPace_RangeFuel.html"
         with open(out_path, "w", encoding="utf-8") as fh:
@@ -10723,7 +11088,10 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 should_send = False
                 print(f"[VolPace Email | Dedup] Already sent today's {vp['cutoff_time']} alert.", flush=True)
         if should_send:
-            sent_email = send_volpace_email(ranked, len(all_rows), snap_label, html_doc, always_send=always_send, params=vp)
+            sent_email = send_volpace_email(
+                ranked, len(all_rows), snap_label, html_doc,
+                always_send=always_send, params=vp, room_susvol_ranked=room_susvol_ranked,
+            )
             sent_tg = send_volpace_telegram(ranked, len(all_rows), snap_label, params=vp)
             if (sent_email or sent_tg) and use_cache and is_live_today:
                 merged = (load_alerted_signals(cache_dir, target_date_str) | sig)
