@@ -10204,6 +10204,31 @@ def filter_room_susvol_chop(rs_ranked_all, volpace_symbols=None, *, red_only: bo
     return clean_ranked, chop_removed
 
 
+def filter_volpace_chop(ranked, chop_symbols=None):
+    """
+    Remove CHOP conflict stocks from the VolPace ranked list and re-number rank / is_top1.
+    Returns (clean_ranked, removed_symbols).
+    """
+    chop_set = {str(s or "").strip().upper() for s in (chop_symbols or []) if str(s or "").strip()}
+    if not chop_set:
+        return list(ranked or []), []
+    removed = []
+    kept = []
+    for r in (ranked or []):
+        sym = str(r.get("symbol") or "").strip().upper()
+        if sym in chop_set:
+            removed.append(sym)
+            continue
+        kept.append(r)
+    clean_ranked = []
+    for idx, r in enumerate(kept, 1):
+        rr = dict(r)
+        rr["rank"] = idx
+        rr["is_top1"] = (idx == 1)
+        clean_ranked.append(rr)
+    return clean_ranked, removed
+
+
 def _fetch_max20_pct_for_target(
     target,
     target_d: date,
@@ -10733,6 +10758,16 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
           <pre>{html_lib.escape(backtest_summary['text'])}</pre>
         </div>"""
 
+    vp_chop_list = [str(s) for s in (room_susvol_chop or []) if str(s).strip()]
+    vp_chop_html = (
+        f"<div style='margin:0 0 12px;padding:8px 10px;background:#422006;border:1px solid #d97706;"
+        f"border-radius:8px;font-size:12px;color:#fcd34d;'>"
+        f"<b>CHOP (removed from both tables &mdash; conflicted between VolPace UP &amp; RoomLeft&times;SusVol Top 15):</b> "
+        f"{html_lib.escape(', '.join(vp_chop_list))}</div>"
+        if vp_chop_list
+        else ""
+    )
+
     room_susvol_html = (
         build_room_susvol_html_section(room_susvol_ranked, total_scanned, params=vp, chop_removed=room_susvol_chop)
         if room_susvol_ranked is not None
@@ -10781,6 +10816,7 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
       <div class="meta">Snapshot: {html_lib.escape(snap_label)} | Scanned: {total_scanned} NSE F&amp;O Stocks | Qualifiers: {len(ranked)} | Mode: EXCLUSIVE (all other strategies disabled)</div>
     </div>
     {hero_html}
+    {vp_chop_html}
     {table_html}
     {bt_html}
     <div class="rules">
@@ -10868,6 +10904,10 @@ def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: st
         f"Rules: |Gap| <= {vp['max_abs_gap_pct']:.2f}%, Close@{vp['c35_time']} > Open & Close@{vp['cutoff_time']} > Open, RangeFuelLeft% > {vp['min_range_fuel_pct']:.1f}% ({vp['lookback_days']}d)",
         "",
     ]
+    vp_chop_list = [str(s) for s in (room_susvol_chop or []) if str(s).strip()]
+    if vp_chop_list:
+        lines.append(f"CHOP (removed from both tables): {', '.join(vp_chop_list)}")
+        lines.append("")
     if ranked:
         top1 = ranked[0]
         lines.append(
@@ -11074,12 +11114,6 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 continue
 
     ranked, all_rows = rank_volpace_range_fuel_candidates(all_rows)
-    print(
-        f"[VolPace {vp['cutoff_time']}] Evaluated {len(all_rows)}/{len(targets)} F&O stocks in {time.time() - t0:.1f}s -> {len(ranked)} qualifier(s).",
-        flush=True,
-    )
-    print_volpace_range_fuel_report(ranked, len(all_rows), snap_label, all_rows=all_rows, params=vp)
-
     # Additive RoomLeft x SustainedVol table (isolated so existing logic can never be affected)
     room_susvol_ranked = None
     room_susvol_chop = None
@@ -11119,14 +11153,29 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
         room_susvol_ranked, room_susvol_chop = filter_room_susvol_chop(
             rs_ranked_all, vp_conflict_syms, red_only=True, top_n=15,
         )
-        print_room_susvol_report(
-            room_susvol_ranked, len(room_susvol_ranked), snap_label,
-            params=vp, chop_removed=room_susvol_chop,
-        )
+        if room_susvol_chop:
+            ranked, vp_chop_removed = filter_volpace_chop(ranked, room_susvol_chop)
+            if vp_chop_removed:
+                print(
+                    f"[CHOP Filter] Removed from BOTH tables (VolPace UP & RoomLeft x SusVol Top 15): "
+                    f"{', '.join(vp_chop_removed)}",
+                    flush=True,
+                )
     except Exception as _rs_err:
         print(f"[RoomLeft x SusVol] [warn] Skipped additive table ({_rs_err})", flush=True)
         room_susvol_ranked = None
         room_susvol_chop = None
+
+    print(
+        f"[VolPace {vp['cutoff_time']}] Evaluated {len(all_rows)}/{len(targets)} F&O stocks in {time.time() - t0:.1f}s -> {len(ranked)} qualifier(s).",
+        flush=True,
+    )
+    print_volpace_range_fuel_report(ranked, len(all_rows), snap_label, all_rows=all_rows, params=vp)
+    if room_susvol_ranked is not None:
+        print_room_susvol_report(
+            room_susvol_ranked, len(room_susvol_ranked), snap_label,
+            params=vp, chop_removed=room_susvol_chop,
+        )
 
     html_doc = build_volpace_range_fuel_html(
         ranked, len(all_rows), snap_label, params=vp,
