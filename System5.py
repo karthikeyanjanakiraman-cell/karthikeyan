@@ -10166,6 +10166,44 @@ def rank_room_susvol_candidates(rows):
     return ranked
 
 
+def filter_room_susvol_chop(rs_ranked_all, volpace_symbols=None, *, red_only: bool = True, top_n: int = 15):
+    """
+    Remove any stock that conflicts with the bullish VolPace table (labeled CHOP)
+    and optionally keep only bearish/red stocks (Chg@cutoff < 0).
+    Returns (clean_ranked, chop_removed_symbols).
+    """
+    vp_set = {str(s or "").strip().upper() for s in (volpace_symbols or []) if str(s or "").strip()}
+    top_n_eff = max(1, int(top_n or 15))
+    chop_removed = []
+    seen_chop = set()
+
+    # Record any VolPace stock appearing in the unfiltered Top N or among red candidates
+    for idx, r in enumerate(rs_ranked_all or [], 1):
+        sym = str(r.get("symbol") or "").strip().upper()
+        if sym in vp_set and sym not in seen_chop:
+            chg_val = float(r.get("chg_pct") or 0.0)
+            if idx <= top_n_eff or (not red_only) or chg_val < 0.0:
+                chop_removed.append(sym)
+                seen_chop.add(sym)
+
+    kept = []
+    for r in (rs_ranked_all or []):
+        sym = str(r.get("symbol") or "").strip().upper()
+        if sym in vp_set:
+            continue
+        if red_only and float(r.get("chg_pct") or 0.0) >= 0.0:
+            continue
+        kept.append(r)
+
+    clean_ranked = []
+    for idx, r in enumerate(kept, 1):
+        rr = dict(r)
+        rr["rank"] = idx
+        rr["is_top1"] = (idx == 1)
+        clean_ranked.append(rr)
+    return clean_ranked, chop_removed
+
+
 def _fetch_max20_pct_for_target(
     target,
     target_d: date,
@@ -10205,7 +10243,7 @@ def _fetch_max20_pct_for_target(
     return sym, m20
 
 
-def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, params=None, top_n: int = 15) -> str:
+def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, params=None, top_n: int = 15, chop_removed=None) -> str:
     """
     Render a separate dark-themed HTML table for RoomLeft x SustainedVol at the bottom of the email.
     """
@@ -10214,12 +10252,22 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
     cut_lbl = html_lib.escape(vp["cutoff_time"])
     lb = int(vp["lookback_days"])
     has_post = any(r.get("_has_post_bars") for r in shown)
+    chop_list = [str(s) for s in (chop_removed or []) if str(s).strip()]
+    chop_html = (
+        f"\n      <div style='margin:0 0 10px;padding:8px 10px;background:#422006;border:1px solid #d97706;"
+        f"border-radius:8px;font-size:12px;color:#fcd34d;'>"
+        f"<b>CHOP (removed &mdash; appeared in both VolPace UP &amp; RoomLeft&times;SusVol DOWN):</b> "
+        f"{html_lib.escape(', '.join(chop_list))}</div>"
+        if chop_list
+        else ""
+    )
     if not shown:
         return (
             f"\n    <div style='margin-top:22px;padding-top:16px;border-top:1px solid #334155;'>"
             f"\n      <div style='font-size:16px;font-weight:800;color:#f8fafc;margin-bottom:4px;'>"
             f"RoomLeft &times; SustainedVol Score &middot; {cut_lbl} IST (Top {int(top_n or 15)})</div>"
-            f"\n      <p class='empty'>No stocks evaluated for RoomLeft &times; SustainedVol at {cut_lbl} IST.</p>"
+            f"{chop_html}"
+            f"\n      <p class='empty'>No red non-chop stocks matched RoomLeft &times; SustainedVol at {cut_lbl} IST.</p>"
             f"\n    </div>"
         )
     rows_html = []
@@ -10255,8 +10303,9 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
         Formula: Score = (Max{lb} + RoomLeft) &times; SustainedVol &nbsp;|&nbsp;
         RoomLeft = Max{lb} &minus; Rng(09:15&ndash;{cut_lbl}) &nbsp;|&nbsp;
         SustainedVol = bars with Vol &gt; avg bar Vol &divide; N &nbsp;|&nbsp;
-        Ranked DESC (strictly causal, #1 highlighted)
-      </div>
+        Red only (Chg &lt; 0) &amp; VolPace conflicts removed as CHOP &nbsp;|&nbsp;
+        Ranked DESC (#1 highlighted)
+      </div>{chop_html}
       <table>
         <thead>
           <tr>
@@ -10269,21 +10318,24 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
     </div>"""
 
 
-def format_room_susvol_text_section(room_susvol_ranked, total_scanned: int, params=None, top_n: int = 15) -> str:
+def format_room_susvol_text_section(room_susvol_ranked, total_scanned: int, params=None, top_n: int = 15, chop_removed=None) -> str:
     """
     Plain-text bottom section for RoomLeft x SustainedVol email body.
     """
     vp = dict(_volpace_param_defaults(), **(params or {}))
     shown = list((room_susvol_ranked or [])[:max(1, int(top_n or 15))])
     lb = int(vp["lookback_days"])
+    chop_list = [str(s) for s in (chop_removed or []) if str(s).strip()]
     lines = [
         "",
         "-" * 88,
         f"ROOMLEFT x SUSTAINEDVOL SCORE ({vp['cutoff_time']} IST) | Top {len(shown)} of {total_scanned}",
-        f"Formula: Score = (Max{lb} + RoomLeft) * SustainedVol | RoomLeft = Max{lb} - Rng | SusVol = bars Vol>avg / N",
+        f"Formula: Score = (Max{lb} + RoomLeft) * SustainedVol | Red only (Chg<0) | VolPace conflicts removed as CHOP",
     ]
+    if chop_list:
+        lines.append(f"CHOP (removed - in both VolPace UP & RoomLeft x SusVol DOWN): {', '.join(chop_list)}")
     if not shown:
-        lines.append(f"  No stocks evaluated for RoomLeft x SustainedVol at {vp['cutoff_time']} IST.")
+        lines.append(f"  No red non-chop stocks matched RoomLeft x SustainedVol at {vp['cutoff_time']} IST.")
         return "\n".join(lines)
     for r in shown:
         post_part = f" | LTP {r['ltp']:.2f} ({r['post_ret_pct']:+.2f}%)" if r.get("_has_post_bars") else ""
@@ -10295,23 +10347,26 @@ def format_room_susvol_text_section(room_susvol_ranked, total_scanned: int, para
     return "\n".join(lines)
 
 
-def print_room_susvol_report(room_susvol_ranked, total_scanned: int, snap_label: str, params=None, top_n: int = 15):
+def print_room_susvol_report(room_susvol_ranked, total_scanned: int, snap_label: str, params=None, top_n: int = 15, chop_removed=None):
     """
     Console bottom section for RoomLeft x SustainedVol (leaves existing console report untouched).
     """
     vp = dict(_volpace_param_defaults(), **(params or {}))
     shown = list((room_susvol_ranked or [])[:max(1, int(top_n or 15))])
     lb = int(vp["lookback_days"])
+    chop_list = [str(s) for s in (chop_removed or []) if str(s).strip()]
     sep = "=" * 96
     print(sep)
     print(f"ROOMLEFT x SUSTAINEDVOL SCORE ({vp['cutoff_time']} IST) | {snap_label} | Top {len(shown)} of {total_scanned}")
     print(
         f"Formula: Score = (Max{lb} + RoomLeft) * SustainedVol | "
-        f"RoomLeft = Max{lb} - Rng(09:15-{vp['cutoff_time']}) | SusVol = bars(Vol > avg)/N | Sort: Score DESC"
+        f"Red only (Chg<0) | VolPace conflicts removed as CHOP | Sort: Score DESC"
     )
+    if chop_list:
+        print(f"CHOP (removed - in both VolPace UP & RoomLeft x SusVol DOWN): {', '.join(chop_list)}")
     print(sep)
     if not shown:
-        print(f"  No stocks evaluated for RoomLeft x SustainedVol at {vp['cutoff_time']} IST.")
+        print(f"  No red non-chop stocks matched RoomLeft x SustainedVol at {vp['cutoff_time']} IST.")
         print(sep + "\n")
         return
     has_post = any(r.get("_has_post_bars") for r in shown)
@@ -10595,7 +10650,7 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
     print(sep + "\n")
 
 
-def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, backtest_summary: dict = None, params=None, room_susvol_ranked=None) -> str:
+def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, backtest_summary: dict = None, params=None, room_susvol_ranked=None, room_susvol_chop=None) -> str:
     vp = dict(_volpace_param_defaults(), **(params or {}))
     has_post = any(r.get("_has_post_bars") for r in (ranked or []))
     if ranked:
@@ -10679,7 +10734,7 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
         </div>"""
 
     room_susvol_html = (
-        build_room_susvol_html_section(room_susvol_ranked, total_scanned, params=vp)
+        build_room_susvol_html_section(room_susvol_ranked, total_scanned, params=vp, chop_removed=room_susvol_chop)
         if room_susvol_ranked is not None
         else ""
     )
@@ -10783,7 +10838,7 @@ def send_volpace_telegram(ranked, total_scanned: int, snap_label: str, params=No
     return False
 
 
-def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: str, always_send: bool = True, params=None, room_susvol_ranked=None) -> bool:
+def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: str, always_send: bool = True, params=None, room_susvol_ranked=None, room_susvol_chop=None) -> bool:
     vp = dict(_volpace_param_defaults(), **(params or {}))
     if (not always_send) and (not ranked):
         print("[VolPace Email] Skipped: 0 qualifiers.", flush=True)
@@ -10830,7 +10885,7 @@ def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: st
         lines.append(f"STAND ASIDE TODAY — 0 qualifying stocks matched at {vp['cutoff_time']} IST.")
 
     if room_susvol_ranked is not None:
-        lines.append(format_room_susvol_text_section(room_susvol_ranked, total_scanned, params=vp))
+        lines.append(format_room_susvol_text_section(room_susvol_ranked, total_scanned, params=vp, chop_removed=room_susvol_chop))
 
     msg = EmailMessage()
     msg["Subject"] = subj
@@ -11027,6 +11082,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
 
     # Additive RoomLeft x SustainedVol table (isolated so existing logic can never be affected)
     room_susvol_ranked = None
+    room_susvol_chop = None
     try:
         max20_map = {}
         rs_targets = [rs_inputs[s][1] for s in rs_inputs]
@@ -11058,14 +11114,23 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
             )
             if r_ev:
                 rs_rows.append(r_ev)
-        room_susvol_ranked = rank_room_susvol_candidates(rs_rows)
-        print_room_susvol_report(room_susvol_ranked, len(room_susvol_ranked), snap_label, params=vp)
+        rs_ranked_all = rank_room_susvol_candidates(rs_rows)
+        vp_conflict_syms = [r["symbol"] for r in (ranked or [])]
+        room_susvol_ranked, room_susvol_chop = filter_room_susvol_chop(
+            rs_ranked_all, vp_conflict_syms, red_only=True, top_n=15,
+        )
+        print_room_susvol_report(
+            room_susvol_ranked, len(room_susvol_ranked), snap_label,
+            params=vp, chop_removed=room_susvol_chop,
+        )
     except Exception as _rs_err:
         print(f"[RoomLeft x SusVol] [warn] Skipped additive table ({_rs_err})", flush=True)
         room_susvol_ranked = None
+        room_susvol_chop = None
 
     html_doc = build_volpace_range_fuel_html(
-        ranked, len(all_rows), snap_label, params=vp, room_susvol_ranked=room_susvol_ranked,
+        ranked, len(all_rows), snap_label, params=vp,
+        room_susvol_ranked=room_susvol_ranked, room_susvol_chop=room_susvol_chop,
     )
     if getattr(args, "save_html", True):
         out_path = getattr(args, "html_out", "") or "System7_v3_VolPace_RangeFuel.html"
@@ -11090,7 +11155,8 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
         if should_send:
             sent_email = send_volpace_email(
                 ranked, len(all_rows), snap_label, html_doc,
-                always_send=always_send, params=vp, room_susvol_ranked=room_susvol_ranked,
+                always_send=always_send, params=vp,
+                room_susvol_ranked=room_susvol_ranked, room_susvol_chop=room_susvol_chop,
             )
             sent_tg = send_volpace_telegram(ranked, len(all_rows), snap_label, params=vp)
             if (sent_email or sent_tg) and use_cache and is_live_today:
