@@ -10432,12 +10432,17 @@ def _vp_td(content: str, align: str = "right", color: str = "#f1f5f9", bold: boo
     )
 
 
-def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, params=None, top_n: int = 15, chop_removed=None) -> str:
+def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, params=None, top_n=None, chop_removed=None) -> str:
     """
     Render the uniform dark-themed Selloff-Day SHORT Watchlist section (matching BUY layout & alignment).
+    When top_n is None, renders the entire list (used for full HTML file & attachment).
     """
     vp = dict(_volpace_param_defaults(), **(params or {}))
-    shown = list((room_susvol_ranked or [])[:max(1, int(top_n or 15))])
+    all_short = list(room_susvol_ranked or [])
+    if top_n is None:
+        shown = all_short
+    else:
+        shown = all_short[:max(1, int(top_n))]
     cut_lbl = html_lib.escape(vp["cutoff_time"])
     lb = int(vp["lookback_days"])
     has_post = any(r.get("_has_post_bars") for r in shown)
@@ -10453,12 +10458,17 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
         "<b style='color:#fde047;'>Watchlist only &mdash; NOT an automatic daily trade.</b> "
         "<span style='color:#fef9c3;'>Use only on big market selloff days.</span></div>"
     )
+    short_count_lbl = (
+        f"Top {len(shown)} of {len(all_short)}"
+        if top_n is not None and len(all_short) > len(shown)
+        else f"All {len(shown)} of {total_scanned}"
+    )
     header_html = (
         f"<div style='background-color:#1f1215;border:1px solid #7f1d1d;border-left:5px solid #ef4444;"
         f"border-radius:10px;padding:12px 16px;margin-bottom:12px;'>"
         f"<div style='font-size:16px;font-weight:800;color:#f8fafc;margin-bottom:4px;'>"
         f"Selloff-Day SHORT Watchlist &middot; {cut_lbl} IST "
-        f"(Top {len(shown)} of {total_scanned})</div>"
+        f"({short_count_lbl})</div>"
         f"<div style='font-size:12px;color:#fca5a5;line-height:1.45;'>"
         f"Sort: Rm&times;logVP = RoomLeft &times; ln(1 + VolPace%) DESC &nbsp;|&nbsp; "
         f"RoomLeft = Max{lb} &minus; Rng(09:15&ndash;{cut_lbl}) &nbsp;|&nbsp; "
@@ -10585,23 +10595,29 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
         </table>
       </div>
       <div style="margin-top:10px;font-size:12px;color:#94a3b8;line-height:1.45;">
-        Note: Ranked by Rm&times;logVP = RoomLeft &times; ln(1 + VolPace%) DESC on red stocks (Chg@{cut_lbl} &lt; 0) with VolPace conflicts removed as CHOP. Watchlist only &mdash; NOT an automatic daily trade; use only on big market selloff days.
+        {f"<b style='color:#cbd5e1;'>Showing Top {len(shown)} of {len(all_short)} in email body &mdash; open attached HTML for full list.</b><br/>" if top_n is not None and len(all_short) > len(shown) else ""}Note: Ranked by Rm&times;logVP = RoomLeft &times; ln(1 + VolPace%) DESC on red stocks (Chg@{cut_lbl} &lt; 0) with VolPace conflicts removed as CHOP. Watchlist only &mdash; NOT an automatic daily trade; use only on big market selloff days.
       </div>
     </div>"""
 
 
-def format_room_susvol_text_section(room_susvol_ranked, total_scanned: int, params=None, top_n: int = 15, chop_removed=None) -> str:
+def format_room_susvol_text_section(room_susvol_ranked, total_scanned: int, params=None, top_n: int = 10, chop_removed=None) -> str:
     """
     Plain-text bottom section for Selloff-Day SHORT Watchlist (mirrors BUY email layout).
     """
     vp = dict(_volpace_param_defaults(), **(params or {}))
-    shown = list((room_susvol_ranked or [])[:max(1, int(top_n or 15))])
+    all_short = list(room_susvol_ranked or [])
+    shown = all_short[:max(1, int(top_n or 10))]
     lb = int(vp["lookback_days"])
     chop_list = [str(s) for s in (chop_removed or []) if str(s).strip()]
+    short_count_lbl = (
+        f"Top {len(shown)} of {len(all_short)}"
+        if len(all_short) > len(shown)
+        else f"All {len(shown)} of {total_scanned}"
+    )
     lines = [
         "",
         "=" * 100,
-        f"SELLOFF-DAY SHORT WATCHLIST ({vp['cutoff_time']} IST) | Top {len(shown)} of {total_scanned}",
+        f"SELLOFF-DAY SHORT WATCHLIST ({vp['cutoff_time']} IST) | {short_count_lbl}",
         "NOTICE: Watchlist only - NOT an automatic daily trade. Use only on big market selloff days.",
         f"Sort: Rm*logVP = RoomLeft * ln(1 + VolPace%) DESC | Red only (Chg<0) | VolPace conflicts removed as CHOP",
     ]
@@ -11011,19 +11027,26 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
     print(sep + "\n")
 
 
-def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, backtest_summary: dict = None, params=None, room_susvol_ranked=None, room_susvol_chop=None, nifty_bias=None) -> str:
+def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, backtest_summary: dict = None, params=None, room_susvol_ranked=None, room_susvol_chop=None, nifty_bias=None, top_n=None) -> str:
     vp = dict(_volpace_param_defaults(), **(params or {}))
     cut_lbl = html_lib.escape(vp["cutoff_time"])
     c35_lbl = html_lib.escape(vp["c35_time"])
     lb = int(vp["lookback_days"])
-    has_post = any(r.get("_has_post_bars") for r in (ranked or []))
+    all_long = list(ranked or [])
+    shown_long = all_long if top_n is None else all_long[:max(1, int(top_n))]
+    has_post = any(r.get("_has_post_bars") for r in shown_long)
+    buy_count_lbl = (
+        f"Top {len(shown_long)} of {len(all_long)} qualifiers"
+        if top_n is not None and len(all_long) > len(shown_long)
+        else f"Qualifiers: {len(all_long)} of {total_scanned}"
+    )
 
     buy_header_html = (
         f"<div style='background-color:#0f172a;border:1px solid #1e3a8a;border-left:5px solid #3b82f6;"
         f"border-radius:10px;padding:12px 16px;margin-bottom:12px;'>"
         f"<div style='font-size:16px;font-weight:800;color:#f8fafc;margin-bottom:4px;'>"
         f"VolPace + Range Fuel &middot; BUY Table &middot; {cut_lbl} IST "
-        f"(Qualifiers: {len(ranked or [])} of {total_scanned})</div>"
+        f"({buy_count_lbl})</div>"
         f"<div style='font-size:12px;color:#93c5fd;line-height:1.45;'>"
         f"Sort: VolPace% DESC &nbsp;|&nbsp; Gates: |Gap| &le; {vp['max_abs_gap_pct']:.2f}%, "
         f"C@{c35_lbl} &gt; O0 &amp; C@{cut_lbl} &gt; O0, Fuel &gt; {vp['min_range_fuel_pct']:.1f}% ({lb}d)</div>"
@@ -11087,7 +11110,7 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
         </div>"""
 
     rows_html = []
-    for r in (ranked or []):
+    for r in shown_long:
         row_bg = "#172554" if r.get("is_top1") else "#111827"
         trig_px = float(r.get("buy_trigger_px") if r.get("buy_trigger_px") is not None else r.get("hi38_px") or r["entry_px"])
         gap_col = "#4ade80" if float(r.get("gap_pct") or 0.0) >= 0.0 else "#f87171"
@@ -11163,8 +11186,13 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
         "conflicted between VolPace UP &amp; Short Watchlist Top 15",
     )
 
+    buy_trunc_note = (
+        f"<div style='margin-top:8px;font-size:12px;color:#cbd5e1;'><b>Showing Top {len(shown_long)} of {len(all_long)} in email body &mdash; open attached HTML for full list.</b></div>"
+        if top_n is not None and len(all_long) > len(shown_long)
+        else ""
+    )
     room_susvol_html = (
-        build_room_susvol_html_section(room_susvol_ranked, total_scanned, params=vp, chop_removed=room_susvol_chop)
+        build_room_susvol_html_section(room_susvol_ranked, total_scanned, params=vp, top_n=top_n, chop_removed=room_susvol_chop)
         if room_susvol_ranked is not None
         else ""
     )
@@ -11214,6 +11242,7 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
     {hero_html}
     {vp_chop_html}
     {table_html}
+    {buy_trunc_note}
     {bt_html}
     <div class="rules" style="margin-top:10px;font-size:12px;color:#94a3b8;line-height:1.45;">
       Rules: Strictly causal 09:15-{cut_lbl} window (bars &lt; {cut_lbl}). Gate 1: |Gap%| &le; {vp['max_abs_gap_pct']:.2f}%, Close@{c35_lbl} &gt; Open &amp; Close@{cut_lbl} &gt; Open. Gate 2: RangeFuelLeft% &gt; {vp['min_range_fuel_pct']:.1f}% vs {lb}-day ADR. Ranked by simple VolPace%. <b style="color:#cbd5e1;">Trigger:</b> enter ONLY on break above Morning High (09:15&ndash;{cut_lbl} High) before 10:30 IST; if not broken, NO TRADE.
@@ -11318,24 +11347,34 @@ def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: st
             f"Gap {top1['gap_pct']:+.2f}% | Mv@{vp['c35_time']} {top1['mv35_pct']:+.2f}% | Mv@{vp['cutoff_time']} {top1['mv38_pct']:+.2f}% | ADR{vp['lookback_days']} {top1['adr20_pct']:.2f}%"
         )
         lines.append("")
-        for r in ranked[:15]:
+        for r in ranked[:10]:
             r_trig = float(r.get("buy_trigger_px") if r.get("buy_trigger_px") is not None else r.get("hi38_px") or r["entry_px"])
             lines.append(
                 f"  #{r['rank']:<2} {r['symbol']:<12} {r['sector'][:10]:<10} | VP {r['vol_pace_pct']:5.1f}% | Fuel {r['range_fuel_pct']:5.1f}% | "
                 f"BUY > {r_trig:9.2f} | Gap {r['gap_pct']:+6.2f}% | Mv35 {r['mv35_pct']:+6.2f}% | MvCut {r['mv38_pct']:+6.2f}% | Ent {r['entry_px']:9.2f}"
             )
+        if len(ranked) > 10:
+            lines.append(f"  ... showing Top 10 of {len(ranked)} in email body — open attached HTML for full list.")
     else:
         lines.append(f"STAND ASIDE TODAY — 0 qualifying stocks matched at {vp['cutoff_time']} IST.")
 
     if room_susvol_ranked is not None:
-        lines.append(format_room_susvol_text_section(room_susvol_ranked, total_scanned, params=vp, chop_removed=room_susvol_chop))
+        lines.append(format_room_susvol_text_section(room_susvol_ranked, total_scanned, params=vp, top_n=10, chop_removed=room_susvol_chop))
+        if len(room_susvol_ranked) > 10:
+            lines.append(f"  ... showing Top 10 of {len(room_susvol_ranked)} in email body — open attached HTML for full list.")
+
+    email_body_html = build_volpace_range_fuel_html(
+        ranked, total_scanned, snap_label, params=vp,
+        room_susvol_ranked=room_susvol_ranked, room_susvol_chop=room_susvol_chop,
+        nifty_bias=nifty_bias, top_n=10,
+    )
 
     msg = EmailMessage()
     msg["Subject"] = subj
     msg["From"] = sender
     msg["To"] = ", ".join(rcpts)
     msg.set_content("\n".join(lines))
-    msg.add_alternative(html_doc, subtype="html")
+    msg.add_alternative(email_body_html, subtype="html")
     msg.add_attachment(
         html_doc.encode("utf-8"),
         maintype="text",
