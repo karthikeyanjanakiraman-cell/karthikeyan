@@ -9928,6 +9928,14 @@ def evaluate_volpace_range_fuel_stock(
     range_used_pct = (range38_pct / adr20_pct) * 100.0
     range_fuel_rem_pct = 100.0 - range_used_pct
     vol_pace_pct = (vol38 / v20) * 100.0
+    if len(win_38) >= 2:
+        _mid = len(win_38) // 2
+        _v1 = sum(float(b.get("v") or 0.0) for b in win_38[:_mid]) / float(max(_mid, 1))
+        _v2 = sum(float(b.get("v") or 0.0) for b in win_38[_mid:]) / float(max(len(win_38) - _mid, 1))
+        vol_accel = _v2 / max(_v1, 1.0)
+    else:
+        vol_accel = 1.0
+    vp_x_accel = vol_pace_pct * vol_accel
 
     gate_gap_ok = abs(gap_pct) <= (float(max_abs_gap_pct) + 1e-9)
     gate_c35_ok = c35 > o0
@@ -9948,6 +9956,15 @@ def evaluate_volpace_range_fuel_stock(
     post_lo = min([c38] + [float(b["l"]) for b in post_bars])
     post_max_gain_pct = ((post_hi - c38) / max(c38, EPS)) * 100.0
     post_max_dd_pct = ((post_lo - c38) / max(c38, EPS)) * 100.0
+    trig_deadline_min = 629  # 10:29 bar (valid until 10:30 IST)
+    trig_bar = next(
+        (b for b in post_bars if int(b["min"]) <= trig_deadline_min and float(b["h"]) > hi38),
+        None,
+    )
+    trigger_hit = bool(trig_bar is not None)
+    trigger_time = _fmt_min(int(trig_bar["min"])) if trig_bar is not None else ""
+    trigger_dist_pct = ((hi38 - c38) / max(c38, EPS)) * 100.0
+    trigger_ret_pct = ((ltp - hi38) / max(hi38, EPS)) * 100.0 if trigger_hit else 0.0
 
     sec = (
         str(target_meta.get("sector"))
@@ -9975,6 +9992,12 @@ def evaluate_volpace_range_fuel_stock(
         "entry_px": round(c38, 2),
         "hi38_px": round(hi38, 2),
         "lo38_px": round(lo38, 2),
+        "buy_trigger_px": round(hi38, 2),
+        "trigger_valid_until": "10:30",
+        "trigger_dist_pct": round(trigger_dist_pct, 2),
+        "trigger_hit": trigger_hit,
+        "trigger_time": trigger_time,
+        "trigger_ret_pct": round(trigger_ret_pct, 2),
         "ltp": round(ltp, 2),
         "ltp_time": _fmt_min(ltp_min),
         "gap_pct": round(gap_pct, 2),
@@ -9987,6 +10010,8 @@ def evaluate_volpace_range_fuel_stock(
         "vol38": int(round(vol38)),
         "v20": int(round(v20)),
         "vol_pace_pct": round(vol_pace_pct, 1),
+        "vol_accel": round(vol_accel, 2),
+        "vp_x_accel": round(vp_x_accel, 1),
         "bars_38": len(win_38),
         "last_bar_min": int(win_38[-1]["min"]),
         "gate_gap_ok": gate_gap_ok,
@@ -10003,6 +10028,8 @@ def evaluate_volpace_range_fuel_stock(
         "post_max_dd_pct": round(post_max_dd_pct, 2),
         "_has_post_bars": bool(post_bars),
         "_vol_pace_raw": float(vol_pace_pct),
+        "_vol_accel_raw": float(vol_accel),
+        "_vp_x_accel_raw": float(vp_x_accel),
         "_fuel_raw": float(range_fuel_rem_pct),
         "_mv38_raw": float(mv38_pct),
     }
@@ -10010,7 +10037,8 @@ def evaluate_volpace_range_fuel_stock(
 
 def rank_volpace_range_fuel_candidates(rows):
     """
-    Rank qualifying stocks strictly by VolPace% descending (Rank #1 = primary trade).
+    Rank qualifying stocks by plain VolPace% descending (Rank #1 = primary trade).
+    Pair Rank #1 with Morning High (09:15-09:38 High) Buy Trigger valid until 10:30 IST.
     Returns (ranked_qualifiers, all_rows).
     """
     all_rows = [r for r in (rows or []) if isinstance(r, dict)]
@@ -10068,12 +10096,14 @@ def evaluate_room_susvol_stock(
     target_meta=None,
     *,
     cutoff_bar_min: int = VOLPACE_C38_MAX_BAR_MIN,
+    v20: float = 0.0,
 ):
     """
     Strictly causal 09:15..cutoff evaluator for:
       RoomLeft     = max20 - rng_0938
       SustainedVol = (count of 1m bars with Vol > avg 1m Vol over window) / N_bars
       Score        = (max20 + RoomLeft) * SustainedVol
+      RmLogVP      = RoomLeft * log(1 + VolPace%)  (primary sort when v20 > 0)
     """
     m20 = float(max20_pct or 0.0)
     if m20 <= 0.0 or not bars_1m or not target_sess:
@@ -10101,10 +10131,15 @@ def evaluate_room_susvol_stock(
     rng_pct = ((hi - lo) / o0) * 100.0
     room_left_pct = m20 - rng_pct
     vols = [float(b.get("v") or 0.0) for b in win]
-    avg_vol = sum(vols) / float(len(vols))
+    tot_vol = sum(vols)
+    avg_vol = tot_vol / float(len(vols))
     above_avg_cnt = sum(1 for v in vols if v > avg_vol)
     sustained_vol = above_avg_cnt / float(len(vols))
     score = (m20 + room_left_pct) * sustained_vol
+    v20_val = float(v20 or 0.0)
+    has_v20 = v20_val > 0.0
+    vol_pace_pct = (tot_vol / v20_val) * 100.0 if has_v20 else 0.0
+    rm_log_vp = room_left_pct * math.log1p(max(0.0, vol_pace_pct)) if has_v20 else score
     chg_pct = ((c_cut - o0) / o0) * 100.0
 
     # Informational post-cutoff tracking (never alters 09:38 Score or ranking)
@@ -10123,6 +10158,8 @@ def evaluate_room_susvol_stock(
         "sector": sec,
         "sess": str(target_sess),
         "score": round(score, 2),
+        "rm_log_vp": round(rm_log_vp, 2),
+        "vol_pace_pct": round(vol_pace_pct, 1),
         "max20_pct": round(m20, 2),
         "rng_pct": round(rng_pct, 2),
         "room_left_pct": round(room_left_pct, 2),
@@ -10136,7 +10173,10 @@ def evaluate_room_susvol_stock(
         "ltp_time": _fmt_min(ltp_min),
         "post_ret_pct": round(post_ret_pct, 2),
         "_has_post_bars": bool(post_bars),
+        "_has_v20": bool(has_v20),
         "_score_raw": float(score),
+        "_rm_log_vp_raw": float(rm_log_vp),
+        "_vol_pace_raw": float(vol_pace_pct),
         "_max20_raw": float(m20),
         "_room_left_raw": float(room_left_pct),
         "_susvol_raw": float(sustained_vol),
@@ -10145,15 +10185,21 @@ def evaluate_room_susvol_stock(
 
 def rank_room_susvol_candidates(rows):
     """
-    Rank stocks descending by Score = (max20 + RoomLeft) * SustainedVol.
+    Rank stocks descending by RoomLeft * log(1 + VolPace%) when v20/vol_pace is available,
+    falling back to Score = (max20 + RoomLeft) * SustainedVol otherwise.
     """
     valid = [r for r in (rows or []) if isinstance(r, dict)]
+    use_rm_log_vp = any(r.get("_has_v20") or r.get("_rm_log_vp_raw") is not None for r in valid)
     valid.sort(
         key=lambda r: (
-            -float(r.get("_score_raw") if r.get("_score_raw") is not None else r.get("score") or 0.0),
-            -float(r.get("_max20_raw") if r.get("_max20_raw") is not None else r.get("max20_pct") or 0.0),
+            -float(
+                (r.get("_rm_log_vp_raw") if r.get("_rm_log_vp_raw") is not None else r.get("rm_log_vp"))
+                if use_rm_log_vp and (r.get("_rm_log_vp_raw") is not None or r.get("rm_log_vp") is not None)
+                else (r.get("_score_raw") if r.get("_score_raw") is not None else r.get("score") or 0.0)
+            ),
             -float(r.get("_room_left_raw") if r.get("_room_left_raw") is not None else r.get("room_left_pct") or 0.0),
-            -float(r.get("_susvol_raw") if r.get("_susvol_raw") is not None else (float(r.get("sustained_vol_pct") or 0.0) / 100.0)),
+            -float(r.get("_vol_pace_raw") if r.get("_vol_pace_raw") is not None else r.get("vol_pace_pct") or 0.0),
+            -float(r.get("_score_raw") if r.get("_score_raw") is not None else r.get("score") or 0.0),
             str(r.get("symbol") or ""),
         )
     )
@@ -10229,6 +10275,70 @@ def filter_volpace_chop(ranked, chop_symbols=None):
     return clean_ranked, removed
 
 
+def evaluate_nifty_morning_bias(target_d: date, target_date_str: str,
+                                cutoff_bar_min: int = VOLPACE_C38_MAX_BAR_MIN,
+                                bars_1m=None):
+    """
+    Strictly causal NIFTY bias badge (NEVER hard-blocks LONG entries so recoveries are captured):
+      - GREEN          : chg >= 0 and 2nd-half slope >= 0
+      - GREEN_PULLBACK : chg >= 0 and 2nd-half slope < 0
+      - RECOVERING     : chg < 0  and (2nd-half slope > 0 or close in upper 40% of morning range)
+      - FALLING        : chg < 0  and 2nd-half slope <= 0 and close in lower 60% of morning range
+    """
+    if bars_1m is None:
+        ikey = FNO_INDEX_NAMES.get("NIFTY")
+        if not ikey:
+            return None
+        today_d = datetime.now(IST).date()
+        if target_d >= today_d:
+            bars_1m = fetch_upstox_intraday_candles(ikey, "1minute", target_d=target_d, allow_public=True)
+        else:
+            bars_1m = fetch_upstox_candles(ikey, "1minute", target_d, target_d, include_intraday=False, allow_public=True)
+    if not bars_1m:
+        return None
+    win = sorted(
+        [
+            b for b in bars_1m
+            if (not b.get("sess") or str(b.get("sess")) == str(target_date_str))
+            and SESSION_OPEN_MIN <= int(b.get("min") or -1) <= int(cutoff_bar_min)
+        ],
+        key=lambda b: int(b["min"]),
+    )
+    if len(win) < 2:
+        return None
+    o0 = float(win[0]["o"])
+    c_cut = float(win[-1]["c"])
+    if o0 <= 0.0:
+        return None
+    hi = max(float(b["h"]) for b in win)
+    lo = min(float(b["l"]) for b in win)
+    mid = len(win) // 2
+    c_mid = float(win[mid]["c"])
+    chg_pct = ((c_cut - o0) / o0) * 100.0
+    h2_pct = ((c_cut - c_mid) / max(c_mid, EPS)) * 100.0
+    cpos = (c_cut - lo) / max(hi - lo, EPS)
+    if chg_pct >= 0.0:
+        if h2_pct >= 0.0:
+            status, label, note = "GREEN", "NIFTY GREEN & RISING", "Supportive — normal LONG focus."
+        else:
+            status, label, note = "GREEN_PULLBACK", "NIFTY GREEN / PULLBACK", "Keep LONGs active; watch follow-through."
+    else:
+        if h2_pct > 0.0 or cpos >= 0.60:
+            status, label, note = "RECOVERING", "NIFTY RED BUT RECOVERING", "Do NOT skip LONGs — recovering from negative; keep top VPxAcc picks active."
+        else:
+            status, label, note = "FALLING", "NIFTY RED & FALLING", "Caution on LONGs — favor SHORT table (no hard block)."
+    return {
+        "status": status,
+        "label": label,
+        "note": note,
+        "chg_pct": round(chg_pct, 2),
+        "h2_pct": round(h2_pct, 2),
+        "cpos_pct": round(cpos * 100.0, 0),
+        "open_px": round(o0, 2),
+        "cut_px": round(c_cut, 2),
+    }
+
+
 def _fetch_max20_pct_for_target(
     target,
     target_d: date,
@@ -10270,7 +10380,7 @@ def _fetch_max20_pct_for_target(
 
 def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, params=None, top_n: int = 15, chop_removed=None) -> str:
     """
-    Render a separate dark-themed HTML table for RoomLeft x SustainedVol at the bottom of the email.
+    Render a separate dark-themed HTML table for RoomLeft x log(1+VolPace) at the bottom of the email.
     """
     vp = dict(_volpace_param_defaults(), **(params or {}))
     shown = list((room_susvol_ranked or [])[:max(1, int(top_n or 15))])
@@ -10281,7 +10391,7 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
     chop_html = (
         f"\n      <div style='margin:0 0 10px;padding:8px 10px;background:#422006;border:1px solid #d97706;"
         f"border-radius:8px;font-size:12px;color:#fcd34d;'>"
-        f"<b>CHOP (removed &mdash; appeared in both VolPace UP &amp; RoomLeft&times;SusVol DOWN):</b> "
+        f"<b>CHOP (removed &mdash; appeared in both VolPace UP &amp; RoomLeft&times;logVP DOWN):</b> "
         f"{html_lib.escape(', '.join(chop_list))}</div>"
         if chop_list
         else ""
@@ -10290,9 +10400,9 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
         return (
             f"\n    <div style='margin-top:22px;padding-top:16px;border-top:1px solid #334155;'>"
             f"\n      <div style='font-size:16px;font-weight:800;color:#f8fafc;margin-bottom:4px;'>"
-            f"RoomLeft &times; SustainedVol Score &middot; {cut_lbl} IST (Top {int(top_n or 15)})</div>"
+            f"Selloff-Day SHORT Watchlist (NOT an auto daily trade) &middot; {cut_lbl} IST (Top {int(top_n or 15)})</div>"
             f"{chop_html}"
-            f"\n      <p class='empty'>No red non-chop stocks matched RoomLeft &times; SustainedVol at {cut_lbl} IST.</p>"
+            f"\n      <p class='empty'>No red non-chop stocks matched at {cut_lbl} IST.</p>"
             f"\n    </div>"
         )
     rows_html = []
@@ -10300,6 +10410,8 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
         row_cls = "top1-row" if r.get("is_top1") else ""
         room_cls = "pos" if float(r.get("room_left_pct") or 0.0) >= 0.0 else "neg"
         chg_cls = "pos" if float(r.get("chg_pct") or 0.0) >= 0.0 else "neg"
+        rm_log_vp = float(r.get("rm_log_vp") if r.get("rm_log_vp") is not None else r.get("score") or 0.0)
+        vp_pct = float(r.get("vol_pace_pct") or 0.0)
         extra_td = (
             f"<td>{r['ltp']:.2f}</td><td class='{'pos' if float(r.get('post_ret_pct') or 0.0) >= 0.0 else 'neg'}'>{r['post_ret_pct']:+.2f}%</td>"
             if has_post
@@ -10310,11 +10422,13 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
             f"<td><b>#{r['rank']}</b></td>"
             f"<td><b>{html_lib.escape(r['symbol'])}</b></td>"
             f"<td>{html_lib.escape(r['sector'])}</td>"
-            f"<td class='vp'><b>{r['score']:.2f}</b></td>"
+            f"<td class='vp'><b>{rm_log_vp:.2f}</b></td>"
+            f"<td>{vp_pct:.1f}%</td>"
             f"<td>{r['max20_pct']:.2f}%</td>"
             f"<td>{r['rng_pct']:.2f}%</td>"
             f"<td class='{room_cls}'>{r['room_left_pct']:+.2f}%</td>"
             f"<td>{r['sustained_vol_pct']:.1f}%</td>"
+            f"<td>{r['score']:.2f}</td>"
             f"<td class='{chg_cls}'>{r['chg_pct']:+.2f}%</td>"
             f"<td><b>{r['entry_px']:.2f}</b></td>"
             f"{extra_td}"
@@ -10323,19 +10437,21 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
     extra_th = f"<th>LTP</th><th>Post-{cut_lbl}</th>" if has_post else ""
     return f"""
     <div style="margin-top:22px;padding-top:16px;border-top:1px solid #334155;">
-      <div style="font-size:16px;font-weight:800;color:#f8fafc;margin-bottom:4px;">RoomLeft &times; SustainedVol Score &middot; {cut_lbl} IST (Top {len(shown)} of {total_scanned})</div>
+      <div style="font-size:16px;font-weight:800;color:#f8fafc;margin-bottom:4px;">Selloff-Day SHORT Watchlist &middot; {cut_lbl} IST (Top {len(shown)} of {total_scanned})</div>
+      <div style="font-size:12px;color:#fcd34d;margin-bottom:6px;">
+        <b>Watchlist only &mdash; NOT an automatic daily trade.</b> Use only on big market selloff days.
+      </div>
       <div style="font-size:12px;color:#93c5fd;margin-bottom:10px;">
-        Formula: Score = (Max{lb} + RoomLeft) &times; SustainedVol &nbsp;|&nbsp;
+        Sort: Rm&times;logVP = RoomLeft &times; ln(1 + VolPace%) DESC &nbsp;|&nbsp;
         RoomLeft = Max{lb} &minus; Rng(09:15&ndash;{cut_lbl}) &nbsp;|&nbsp;
-        SustainedVol = bars with Vol &gt; avg bar Vol &divide; N &nbsp;|&nbsp;
-        Red only (Chg &lt; 0) &amp; VolPace conflicts removed as CHOP &nbsp;|&nbsp;
-        Ranked DESC (#1 highlighted)
+        Score = (Max{lb} + RoomLeft) &times; SusVol &nbsp;|&nbsp;
+        Red only (Chg &lt; 0) &amp; VolPace conflicts removed as CHOP (#1 highlighted)
       </div>{chop_html}
       <table>
         <thead>
           <tr>
-            <th>#</th><th>Symbol</th><th>Sector</th><th>Score</th><th>Max{lb}%</th>
-            <th>Rng%</th><th>RoomLeft%</th><th>SusVol%</th><th>Chg%</th><th>Entry@{cut_lbl}</th>{extra_th}
+            <th>#</th><th>Symbol</th><th>Sector</th><th>Rm&times;logVP</th><th>VolPace%</th><th>Max{lb}%</th>
+            <th>Rng%</th><th>RoomLeft%</th><th>SusVol%</th><th>Score</th><th>Chg%</th><th>Entry@{cut_lbl}</th>{extra_th}
           </tr>
         </thead>
         <tbody>{"".join(rows_html)}</tbody>
@@ -10345,7 +10461,7 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
 
 def format_room_susvol_text_section(room_susvol_ranked, total_scanned: int, params=None, top_n: int = 15, chop_removed=None) -> str:
     """
-    Plain-text bottom section for RoomLeft x SustainedVol email body.
+    Plain-text bottom section for RoomLeft x log(1+VolPace) email body.
     """
     vp = dict(_volpace_param_defaults(), **(params or {}))
     shown = list((room_susvol_ranked or [])[:max(1, int(top_n or 15))])
@@ -10354,71 +10470,79 @@ def format_room_susvol_text_section(room_susvol_ranked, total_scanned: int, para
     lines = [
         "",
         "-" * 88,
-        f"ROOMLEFT x SUSTAINEDVOL SCORE ({vp['cutoff_time']} IST) | Top {len(shown)} of {total_scanned}",
-        f"Formula: Score = (Max{lb} + RoomLeft) * SustainedVol | Red only (Chg<0) | VolPace conflicts removed as CHOP",
+        f"SELLOFF-DAY SHORT WATCHLIST ({vp['cutoff_time']} IST) | Top {len(shown)} of {total_scanned}",
+        "Watchlist only - NOT an automatic daily trade (use only on big selloff days).",
+        f"Sort: Rm*logVP = RoomLeft * ln(1 + VolPace%) DESC | Red only (Chg<0) | VolPace conflicts removed as CHOP",
     ]
     if chop_list:
-        lines.append(f"CHOP (removed - in both VolPace UP & RoomLeft x SusVol DOWN): {', '.join(chop_list)}")
+        lines.append(f"CHOP (removed - in both VolPace UP & RoomLeft x logVP DOWN): {', '.join(chop_list)}")
     if not shown:
-        lines.append(f"  No red non-chop stocks matched RoomLeft x SustainedVol at {vp['cutoff_time']} IST.")
+        lines.append(f"  No red non-chop stocks matched at {vp['cutoff_time']} IST.")
         return "\n".join(lines)
     for r in shown:
+        rm_log_vp = float(r.get("rm_log_vp") if r.get("rm_log_vp") is not None else r.get("score") or 0.0)
+        vp_pct = float(r.get("vol_pace_pct") or 0.0)
         post_part = f" | LTP {r['ltp']:.2f} ({r['post_ret_pct']:+.2f}%)" if r.get("_has_post_bars") else ""
         lines.append(
-            f"  #{r['rank']:<2} {r['symbol']:<12} | Score {r['score']:6.2f} | Max{lb} {r['max20_pct']:5.2f}% | "
+            f"  #{r['rank']:<2} {r['symbol']:<12} | RmLogVP {rm_log_vp:6.2f} | VP {vp_pct:5.1f}% | Max{lb} {r['max20_pct']:5.2f}% | "
             f"Rng {r['rng_pct']:5.2f}% | Room {r['room_left_pct']:+6.2f}% | SusVol {r['sustained_vol_pct']:5.1f}% | "
-            f"Chg {r['chg_pct']:+6.2f}% | Ent {r['entry_px']:.2f}{post_part}"
+            f"Score {r['score']:5.2f} | Chg {r['chg_pct']:+6.2f}% | Ent {r['entry_px']:.2f}{post_part}"
         )
     return "\n".join(lines)
 
 
 def print_room_susvol_report(room_susvol_ranked, total_scanned: int, snap_label: str, params=None, top_n: int = 15, chop_removed=None):
     """
-    Console bottom section for RoomLeft x SustainedVol (leaves existing console report untouched).
+    Console bottom section for RoomLeft x log(1+VolPace) SHORT ranking.
     """
     vp = dict(_volpace_param_defaults(), **(params or {}))
     shown = list((room_susvol_ranked or [])[:max(1, int(top_n or 15))])
     lb = int(vp["lookback_days"])
     chop_list = [str(s) for s in (chop_removed or []) if str(s).strip()]
-    sep = "=" * 96
+    sep = "=" * 108
     print(sep)
-    print(f"ROOMLEFT x SUSTAINEDVOL SCORE ({vp['cutoff_time']} IST) | {snap_label} | Top {len(shown)} of {total_scanned}")
+    print(f"SELLOFF-DAY SHORT WATCHLIST ({vp['cutoff_time']} IST) | {snap_label} | Top {len(shown)} of {total_scanned}")
+    print("Watchlist only - NOT an automatic daily trade (use only on big selloff days).")
     print(
-        f"Formula: Score = (Max{lb} + RoomLeft) * SustainedVol | "
-        f"Red only (Chg<0) | VolPace conflicts removed as CHOP | Sort: Score DESC"
+        f"Sort: Rm*logVP = RoomLeft * ln(1 + VolPace%) DESC | "
+        f"Red only (Chg<0) | VolPace conflicts removed as CHOP"
     )
     if chop_list:
-        print(f"CHOP (removed - in both VolPace UP & RoomLeft x SusVol DOWN): {', '.join(chop_list)}")
+        print(f"CHOP (removed - in both VolPace UP & RoomLeft x logVP DOWN): {', '.join(chop_list)}")
     print(sep)
     if not shown:
-        print(f"  No red non-chop stocks matched RoomLeft x SustainedVol at {vp['cutoff_time']} IST.")
+        print(f"  No red non-chop stocks matched at {vp['cutoff_time']} IST.")
         print(sep + "\n")
         return
     has_post = any(r.get("_has_post_bars") for r in shown)
     if has_post:
         print(
-            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<11} {'SCORE':>7} {'MAX' + str(lb) + '%':>7} {'RNG%':>6} "
-            f"{'ROOM%':>7} {'SUSVOL':>7} {'CHG%':>7} {'ENTRY':>9} {'LTP':>9} {'POST':>8}"
+            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<10} {'RMLOGVP':>7} {'VP%':>6} {'MAX' + str(lb) + '%':>7} {'RNG%':>6} "
+            f"{'ROOM%':>7} {'SUSV':>6} {'SCORE':>6} {'CHG%':>7} {'ENTRY':>9} {'LTP':>9} {'POST':>7}"
         )
         for r in shown:
             mark = "*" if r.get("is_top1") else " "
+            rm_log_vp = float(r.get("rm_log_vp") if r.get("rm_log_vp") is not None else r.get("score") or 0.0)
+            vp_pct = float(r.get("vol_pace_pct") or 0.0)
             print(
-                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:11]:<11} "
-                f"{r['score']:7.2f} {r['max20_pct']:6.2f}% {r['rng_pct']:5.2f}% "
-                f"{r['room_left_pct']:+6.2f}% {r['sustained_vol_pct']:6.1f}% "
-                f"{r['chg_pct']:+6.2f}% {r['entry_px']:9.2f} {r['ltp']:9.2f} {r['post_ret_pct']:+7.2f}%"
+                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:10]:<10} "
+                f"{rm_log_vp:7.2f} {vp_pct:5.1f}% {r['max20_pct']:6.2f}% {r['rng_pct']:5.2f}% "
+                f"{r['room_left_pct']:+6.2f}% {r['sustained_vol_pct']:5.1f}% {r['score']:6.2f} "
+                f"{r['chg_pct']:+6.2f}% {r['entry_px']:9.2f} {r['ltp']:9.2f} {r['post_ret_pct']:+6.2f}%"
             )
     else:
         print(
-            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<11} {'SCORE':>7} {'MAX' + str(lb) + '%':>7} {'RNG%':>6} "
-            f"{'ROOM%':>7} {'SUSVOL':>7} {'CHG%':>7} {'ENTRY':>9} {'OPEN':>9}"
+            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<10} {'RMLOGVP':>7} {'VP%':>6} {'MAX' + str(lb) + '%':>7} {'RNG%':>6} "
+            f"{'ROOM%':>7} {'SUSV':>6} {'SCORE':>6} {'CHG%':>7} {'ENTRY':>9} {'OPEN':>9}"
         )
         for r in shown:
             mark = "*" if r.get("is_top1") else " "
+            rm_log_vp = float(r.get("rm_log_vp") if r.get("rm_log_vp") is not None else r.get("score") or 0.0)
+            vp_pct = float(r.get("vol_pace_pct") or 0.0)
             print(
-                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:11]:<11} "
-                f"{r['score']:7.2f} {r['max20_pct']:6.2f}% {r['rng_pct']:5.2f}% "
-                f"{r['room_left_pct']:+6.2f}% {r['sustained_vol_pct']:6.1f}% "
+                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:10]:<10} "
+                f"{rm_log_vp:7.2f} {vp_pct:5.1f}% {r['max20_pct']:6.2f}% {r['rng_pct']:5.2f}% "
+                f"{r['room_left_pct']:+6.2f}% {r['sustained_vol_pct']:5.1f}% {r['score']:6.2f} "
                 f"{r['chg_pct']:+6.2f}% {r['entry_px']:9.2f} {r['open_px']:9.2f}"
             )
     print(sep + "\n")
@@ -10604,9 +10728,9 @@ def _prompt_volpace_parameters_if_requested(args):
     return args
 
 
-def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str, all_rows=None, params=None):
+def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str, all_rows=None, params=None, nifty_bias=None):
     vp = dict(_volpace_param_defaults(), **(params or {}))
-    sep = "=" * 96
+    sep = "=" * 108
     print(f"\n{sep}")
     print(f"VOLPACE + RANGE FUEL ({vp['cutoff_time']} IST EXCLUSIVE) | {snap_label}")
     print(
@@ -10614,6 +10738,7 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
         f"Gates: |Gap|<={vp['max_abs_gap_pct']:.2f}%, C@{vp['c35_time']}>O0 & C@{vp['cutoff_time']}>O0, "
         f"Fuel>{vp['min_range_fuel_pct']:.1f}% ({vp['lookback_days']}d) | Sort: VolPace% DESC"
     )
+    print("Rule: Enter ONLY if price breaks above Morning High (BUY >) before 10:30 IST. No break = NO TRADE.")
     print(sep)
     if not ranked:
         print(f"  STAND ASIDE — 0 stocks passed both VolPace+Momentum (Gate 1) & Unspent Range Fuel (Gate 2) at {vp['cutoff_time']}.")
@@ -10633,66 +10758,86 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
         return
 
     top1 = ranked[0]
-    live_tag = (
-        f" | LTP {top1['ltp']:.2f} ({top1['post_ret_pct']:+.2f}% since {vp['cutoff_time']} @ {top1['ltp_time']})"
-        if top1.get("_has_post_bars")
-        else ""
+    t1_trig = float(top1.get("buy_trigger_px") if top1.get("buy_trigger_px") is not None else top1.get("hi38_px") or top1["entry_px"])
+    if top1.get("_has_post_bars"):
+        trig_tag = (
+            f" | TRIG {top1['trigger_time']} ({top1['trigger_ret_pct']:+.2f}%)"
+            if top1.get("trigger_hit")
+            else " | NOT TRIGGERED by 10:30"
+        )
+        live_tag = f" | LTP {top1['ltp']:.2f} ({top1['post_ret_pct']:+.2f}% since {vp['cutoff_time']} @ {top1['ltp_time']}){trig_tag}"
+    else:
+        live_tag = " (valid till 10:30 IST — else NO TRADE)"
+    print(
+        f"  >>> #1 BUY PICK: {top1['symbol']} [{top1['sector']}] | "
+        f"BUY > {t1_trig:.2f}{live_tag}"
     )
     print(
-        f"  >>> #1 PRIMARY TRADE PICK: {top1['symbol']} [{top1['sector']}] | "
-        f"VolPace {top1['vol_pace_pct']:.1f}% | Fuel {top1['range_fuel_pct']:.1f}% | "
+        f"      VolPace {top1['vol_pace_pct']:.1f}% | Fuel {top1['range_fuel_pct']:.1f}% | "
         f"Entry @{vp['cutoff_time']} {top1['entry_px']:.2f} | Gap {top1['gap_pct']:+.2f}% | "
-        f"Mv@{vp['c35_time']} {top1['mv35_pct']:+.2f}% -> Mv@{vp['cutoff_time']} {top1['mv38_pct']:+.2f}%{live_tag}"
+        f"Mv@{vp['c35_time']} {top1['mv35_pct']:+.2f}% -> Mv@{vp['cutoff_time']} {top1['mv38_pct']:+.2f}%"
     )
-    print("-" * 96)
+    print("-" * 108)
     has_post = any(r.get("_has_post_bars") for r in ranked)
     if has_post:
         print(
-            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<11} {'VOLPACE':>8} {'FUEL%':>7} "
-            f"{'GAP%':>7} {'MV@35':>7} {'MV@CUT':>7} {'ENTRY':>9} {'LTP':>9} {'POST':>8}"
+            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<10} {'VOLPACE':>7} {'FUEL%':>6} {'BUY >':>9} "
+            f"{'GAP%':>7} {'MV@35':>7} {'MV@CUT':>7} {'LTP':>9} {'POST':>7} {'TRIG':>8}"
         )
         for r in ranked[:15]:
             mark = "*" if r.get("is_top1") else " "
+            trig_px = float(r.get("buy_trigger_px") if r.get("buy_trigger_px") is not None else r.get("hi38_px") or r["entry_px"])
+            trig_lbl = r["trigger_time"] if r.get("trigger_hit") else "NO"
             print(
-                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:11]:<11} "
-                f"{r['vol_pace_pct']:7.1f}% {r['range_fuel_pct']:6.1f}% "
+                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:10]:<10} "
+                f"{r['vol_pace_pct']:6.1f}% {r['range_fuel_pct']:5.1f}% {trig_px:9.2f} "
                 f"{r['gap_pct']:+6.2f}% {r['mv35_pct']:+6.2f}% {r['mv38_pct']:+6.2f}% "
-                f"{r['entry_px']:9.2f} {r['ltp']:9.2f} {r['post_ret_pct']:+7.2f}%"
+                f"{r['ltp']:9.2f} {r['post_ret_pct']:+6.2f}% {trig_lbl:>8}"
             )
     else:
         print(
-            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<11} {'VOLPACE':>8} {'FUEL%':>7} "
-            f"{'GAP%':>7} {'MV@35':>7} {'MV@CUT':>7} {'ENTRY':>9} {'OPEN':>9} {'ADR%':>7}"
+            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<10} {'VOLPACE':>7} {'FUEL%':>6} {'BUY >':>9} "
+            f"{'GAP%':>7} {'MV@35':>7} {'MV@CUT':>7} {'ENTRY':>9} {'OPEN':>9} {'ADR%':>6}"
         )
         for r in ranked[:15]:
             mark = "*" if r.get("is_top1") else " "
+            trig_px = float(r.get("buy_trigger_px") if r.get("buy_trigger_px") is not None else r.get("hi38_px") or r["entry_px"])
             print(
-                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:11]:<11} "
-                f"{r['vol_pace_pct']:7.1f}% {r['range_fuel_pct']:6.1f}% "
+                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:10]:<10} "
+                f"{r['vol_pace_pct']:6.1f}% {r['range_fuel_pct']:5.1f}% {trig_px:9.2f} "
                 f"{r['gap_pct']:+6.2f}% {r['mv35_pct']:+6.2f}% {r['mv38_pct']:+6.2f}% "
-                f"{r['entry_px']:9.2f} {r['open_px']:9.2f} {r['adr20_pct']:6.2f}%"
+                f"{r['entry_px']:9.2f} {r['open_px']:9.2f} {r['adr20_pct']:5.2f}%"
             )
     print(sep + "\n")
 
 
-def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, backtest_summary: dict = None, params=None, room_susvol_ranked=None, room_susvol_chop=None) -> str:
+def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, backtest_summary: dict = None, params=None, room_susvol_ranked=None, room_susvol_chop=None, nifty_bias=None) -> str:
     vp = dict(_volpace_param_defaults(), **(params or {}))
     has_post = any(r.get("_has_post_bars") for r in (ranked or []))
     if ranked:
         top1 = ranked[0]
         top_sym = html_lib.escape(top1["symbol"])
         top_sec = html_lib.escape(top1["sector"])
-        post_chip = (
-            f"<span class='chip'><b>Live LTP ({html_lib.escape(top1['ltp_time'])})</b>: "
-            f"{top1['ltp']:.2f} ({top1['post_ret_pct']:+.2f}% since {html_lib.escape(vp['cutoff_time'])})</span>"
-            if top1.get("_has_post_bars")
-            else ""
-        )
+        t1_trig = float(top1.get("buy_trigger_px") if top1.get("buy_trigger_px") is not None else top1.get("hi38_px") or top1["entry_px"])
+        if top1.get("_has_post_bars"):
+            trig_chip = (
+                f"<span class='chip good'><b>Triggered {html_lib.escape(top1.get('trigger_time', ''))}</b>: {top1['trigger_ret_pct']:+.2f}% from {t1_trig:.2f}</span>"
+                if top1.get("trigger_hit")
+                else f"<span class='chip'><b>Trigger (10:30)</b>: NOT HIT &mdash; NO TRADE</span>"
+            )
+            post_chip = (
+                f"<span class='chip'><b>Live LTP ({html_lib.escape(top1['ltp_time'])})</b>: "
+                f"{top1['ltp']:.2f} ({top1['post_ret_pct']:+.2f}% since {html_lib.escape(vp['cutoff_time'])})</span>"
+                f"{trig_chip}"
+            )
+        else:
+            post_chip = ""
         hero_html = f"""
         <div class="hero-card">
-          <div class="hero-tag">#1 PRIMARY PICK · HIGHEST VOLPACE</div>
+          <div class="hero-tag">#1 BUY PICK &middot; HIGHEST VOLPACE &middot; WAIT FOR MORNING HIGH BREAK</div>
           <div class="hero-title">{top_sym} <span class="sec-badge">{top_sec}</span></div>
           <div class="chips">
+            <span class="chip good"><b>BUY &gt;</b> Rs.{t1_trig:.2f} (valid till 10:30 &mdash; else NO TRADE)</span>
             <span class="chip accent"><b>VolPace</b>: {top1['vol_pace_pct']:.1f}%</span>
             <span class="chip good"><b>Range Fuel Left</b>: {top1['range_fuel_pct']:.1f}%</span>
             <span class="chip"><b>Entry @{html_lib.escape(vp['cutoff_time'])}</b>: Rs.{top1['entry_px']:.2f}</span>
@@ -10714,11 +10859,16 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
     rows_html = []
     for r in (ranked or []):
         row_cls = "top1-row" if r.get("is_top1") else ""
-        post_td = (
-            f"<td>{r['ltp']:.2f}</td><td class='{'pos' if r['post_ret_pct'] >= 0 else 'neg'}'>{r['post_ret_pct']:+.2f}%</td>"
-            if has_post
-            else f"<td>{r['open_px']:.2f}</td><td>{r['adr20_pct']:.2f}%</td>"
-        )
+        trig_px = float(r.get("buy_trigger_px") if r.get("buy_trigger_px") is not None else r.get("hi38_px") or r["entry_px"])
+        if has_post:
+            trig_td = (
+                f"<td class='pos'>{html_lib.escape(r.get('trigger_time', 'YES'))}</td>"
+                if r.get("trigger_hit")
+                else "<td>NO</td>"
+            )
+            post_td = f"<td>{r['ltp']:.2f}</td><td class='{'pos' if r['post_ret_pct'] >= 0 else 'neg'}'>{r['post_ret_pct']:+.2f}%</td>{trig_td}"
+        else:
+            post_td = f"<td>{r['open_px']:.2f}</td><td>{r['adr20_pct']:.2f}%</td>"
         rows_html.append(
             f"<tr class='{row_cls}'>"
             f"<td><b>#{r['rank']}</b></td>"
@@ -10726,21 +10876,26 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
             f"<td>{html_lib.escape(r['sector'])}</td>"
             f"<td class='vp'><b>{r['vol_pace_pct']:.1f}%</b></td>"
             f"<td class='pos'>{r['range_fuel_pct']:.1f}%</td>"
+            f"<td class='pos'><b>{trig_px:.2f}</b></td>"
             f"<td>{r['gap_pct']:+.2f}%</td>"
             f"<td class='pos'>{r['mv35_pct']:+.2f}%</td>"
             f"<td class='pos'>{r['mv38_pct']:+.2f}%</td>"
-            f"<td><b>{r['entry_px']:.2f}</b></td>"
+            f"<td>{r['entry_px']:.2f}</td>"
             f"{post_td}"
             f"</tr>"
         )
 
-    extra_cols = f"<th>LTP</th><th>Post-{html_lib.escape(vp['cutoff_time'])}</th>" if has_post else f"<th>Open</th><th>ADR{vp['lookback_days']}%</th>"
+    extra_cols = (
+        f"<th>LTP</th><th>Post-{html_lib.escape(vp['cutoff_time'])}</th><th>Hit&lt;10:30</th>"
+        if has_post
+        else f"<th>Open</th><th>ADR{vp['lookback_days']}%</th>"
+    )
     table_html = (
         f"""
         <table>
           <thead>
             <tr>
-              <th>#</th><th>Symbol</th><th>Sector</th><th>VolPace%</th><th>Fuel Left</th>
+              <th>#</th><th>Symbol</th><th>Sector</th><th>VolPace%</th><th>Fuel Left</th><th>Buy &gt; (10:30)</th>
               <th>Gap%</th><th>Mv@{html_lib.escape(vp['c35_time'])}</th><th>Mv@{html_lib.escape(vp['cutoff_time'])}</th><th>Entry@{html_lib.escape(vp['cutoff_time'])}</th>{extra_cols}
             </tr>
           </thead>
@@ -10758,11 +10913,12 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
           <pre>{html_lib.escape(backtest_summary['text'])}</pre>
         </div>"""
 
+    nifty_html = ""
     vp_chop_list = [str(s) for s in (room_susvol_chop or []) if str(s).strip()]
     vp_chop_html = (
         f"<div style='margin:0 0 12px;padding:8px 10px;background:#422006;border:1px solid #d97706;"
         f"border-radius:8px;font-size:12px;color:#fcd34d;'>"
-        f"<b>CHOP (removed from both tables &mdash; conflicted between VolPace UP &amp; RoomLeft&times;SusVol Top 15):</b> "
+        f"<b>CHOP (removed from both tables &mdash; conflicted between VolPace UP &amp; Short Watchlist Top 15):</b> "
         f"{html_lib.escape(', '.join(vp_chop_list))}</div>"
         if vp_chop_list
         else ""
@@ -10815,12 +10971,13 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
       <h1>VolPace + Range Fuel · {html_lib.escape(vp['cutoff_time'])} IST Exclusive F&amp;O Scanner</h1>
       <div class="meta">Snapshot: {html_lib.escape(snap_label)} | Scanned: {total_scanned} NSE F&amp;O Stocks | Qualifiers: {len(ranked)} | Mode: EXCLUSIVE (all other strategies disabled)</div>
     </div>
+    {nifty_html}
     {hero_html}
     {vp_chop_html}
     {table_html}
     {bt_html}
     <div class="rules">
-      Rules: Strictly causal 09:15-{html_lib.escape(vp['cutoff_time'])} window (bars &lt; {html_lib.escape(vp['cutoff_time'])}). Gate 1: |Gap%| &lt;= {vp['max_abs_gap_pct']:.2f}%, Close@{html_lib.escape(vp['c35_time'])} &gt; Open &amp; Close@{html_lib.escape(vp['cutoff_time'])} &gt; Open. Gate 2: RangeFuelLeft% &gt; {vp['min_range_fuel_pct']:.1f}% vs {vp['lookback_days']}-day ADR. Ranked descending by VolPace% (MorningVol / {vp['lookback_days']}-day Avg Daily Vol).
+      Rules: Strictly causal 09:15-{html_lib.escape(vp['cutoff_time'])} window (bars &lt; {html_lib.escape(vp['cutoff_time'])}). Gate 1: |Gap%| &lt;= {vp['max_abs_gap_pct']:.2f}%, Close@{html_lib.escape(vp['c35_time'])} &gt; Open &amp; Close@{html_lib.escape(vp['cutoff_time'])} &gt; Open. Gate 2: RangeFuelLeft% &gt; {vp['min_range_fuel_pct']:.1f}% vs {vp['lookback_days']}-day ADR. Ranked by simple VolPace%. <b>Trigger:</b> enter ONLY on break above Morning High (09:15&ndash;{html_lib.escape(vp['cutoff_time'])} High) before 10:30 IST; if not broken, NO TRADE.
     </div>
     {room_susvol_html}
   </div>
@@ -10837,11 +10994,13 @@ def send_volpace_telegram(ranked, total_scanned: int, snap_label: str, params=No
 
     if ranked:
         top1 = ranked[0]
+        t1_trig = float(top1.get("buy_trigger_px") if top1.get("buy_trigger_px") is not None else top1.get("hi38_px") or top1["entry_px"])
         lines = [
             f"{vp['cutoff_time']} VolPace + Range Fuel [{snap_label}]",
             f"Scanned {total_scanned} NSE F&O | Qualified: {len(ranked)}",
             "",
-            f"#1 PICK: {top1['symbol']} ({top1['sector']})",
+            f"#1 BUY PICK: {top1['symbol']} ({top1['sector']})",
+            f"BUY > {t1_trig:.2f} (valid till 10:30 IST - else NO TRADE)",
             f"VolPace: {top1['vol_pace_pct']:.1f}% | Fuel Left: {top1['range_fuel_pct']:.1f}%",
             f"Entry @{vp['cutoff_time']}: {top1['entry_px']:.2f} | Gap: {top1['gap_pct']:+.2f}%",
             f"Mv@{vp['c35_time']}: {top1['mv35_pct']:+.2f}% -> Mv@{vp['cutoff_time']}: {top1['mv38_pct']:+.2f}%",
@@ -10850,8 +11009,9 @@ def send_volpace_telegram(ranked, total_scanned: int, snap_label: str, params=No
             lines.append("")
             lines.append("Other Top Qualifiers:")
             for r in ranked[1:6]:
+                r_trig = float(r.get("buy_trigger_px") if r.get("buy_trigger_px") is not None else r.get("hi38_px") or r["entry_px"])
                 lines.append(
-                    f"#{r['rank']} {r['symbol']}: VP {r['vol_pace_pct']:.1f}% | Fuel {r['range_fuel_pct']:.1f}% | Ent {r['entry_px']:.2f}"
+                    f"#{r['rank']} {r['symbol']}: VP {r['vol_pace_pct']:.1f}% | Fuel {r['range_fuel_pct']:.1f}% | BUY > {r_trig:.2f}"
                 )
     else:
         lines = [
@@ -10874,7 +11034,7 @@ def send_volpace_telegram(ranked, total_scanned: int, snap_label: str, params=No
     return False
 
 
-def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: str, always_send: bool = True, params=None, room_susvol_ranked=None, room_susvol_chop=None) -> bool:
+def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: str, always_send: bool = True, params=None, room_susvol_ranked=None, room_susvol_chop=None, nifty_bias=None) -> bool:
     vp = dict(_volpace_param_defaults(), **(params or {}))
     if (not always_send) and (not ranked):
         print("[VolPace Email] Skipped: 0 qualifiers.", flush=True)
@@ -10890,9 +11050,10 @@ def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: st
     rcpts = [x.strip() for x in re.split(r"[,;]+", rcpt_raw) if x.strip()]
     if ranked:
         top1 = ranked[0]
+        t1_trig = float(top1.get("buy_trigger_px") if top1.get("buy_trigger_px") is not None else top1.get("hi38_px") or top1["entry_px"])
         subj = (
             f"[{vp['cutoff_time']} VolPace+Fuel] #1 {top1['symbol']} "
-            f"(VP {top1['vol_pace_pct']:.1f}% | Fuel {top1['range_fuel_pct']:.1f}% | Ent {top1['entry_px']:.2f}) "
+            f"(BUY > {t1_trig:.2f} till 10:30 | VP {top1['vol_pace_pct']:.1f}% | Fuel {top1['range_fuel_pct']:.1f}%) "
             f"| {len(ranked)} Qualifiers [{snap_label}]"
         )
     else:
@@ -10901,7 +11062,8 @@ def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: st
     lines = [
         f"{vp['cutoff_time']} IST VolPace + Range Fuel Exclusive Scanner | {snap_label}",
         f"Universe: {total_scanned} NSE F&O Stocks | Qualifiers: {len(ranked)}",
-        f"Rules: |Gap| <= {vp['max_abs_gap_pct']:.2f}%, Close@{vp['c35_time']} > Open & Close@{vp['cutoff_time']} > Open, RangeFuelLeft% > {vp['min_range_fuel_pct']:.1f}% ({vp['lookback_days']}d)",
+        f"Rules: |Gap| <= {vp['max_abs_gap_pct']:.2f}%, Close@{vp['c35_time']} > Open & Close@{vp['cutoff_time']} > Open, RangeFuelLeft% > {vp['min_range_fuel_pct']:.1f}% ({vp['lookback_days']}d) | Sort: VolPace% DESC",
+        "Trigger Rule: Enter ONLY if price breaks above Morning High (BUY >) before 10:30 IST. No break = NO TRADE.",
         "",
     ]
     vp_chop_list = [str(s) for s in (room_susvol_chop or []) if str(s).strip()]
@@ -10910,16 +11072,18 @@ def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: st
         lines.append("")
     if ranked:
         top1 = ranked[0]
+        t1_trig = float(top1.get("buy_trigger_px") if top1.get("buy_trigger_px") is not None else top1.get("hi38_px") or top1["entry_px"])
         lines.append(
-            f"#1 PRIMARY PICK: {top1['symbol']} [{top1['sector']}] | VolPace {top1['vol_pace_pct']:.1f}% | "
-            f"Fuel {top1['range_fuel_pct']:.1f}% | Entry @{vp['cutoff_time']} {top1['entry_px']:.2f} | "
+            f"#1 BUY PICK: {top1['symbol']} [{top1['sector']}] | BUY > {t1_trig:.2f} (valid till 10:30 IST - else NO TRADE) | "
+            f"VP {top1['vol_pace_pct']:.1f}% | Fuel {top1['range_fuel_pct']:.1f}% | Entry @{vp['cutoff_time']} {top1['entry_px']:.2f} | "
             f"Gap {top1['gap_pct']:+.2f}% | Mv@{vp['c35_time']} {top1['mv35_pct']:+.2f}% | Mv@{vp['cutoff_time']} {top1['mv38_pct']:+.2f}%"
         )
         lines.append("")
         for r in ranked[:15]:
+            r_trig = float(r.get("buy_trigger_px") if r.get("buy_trigger_px") is not None else r.get("hi38_px") or r["entry_px"])
             lines.append(
                 f"  #{r['rank']} {r['symbol']:<12} | VP {r['vol_pace_pct']:5.1f}% | Fuel {r['range_fuel_pct']:5.1f}% | "
-                f"Gap {r['gap_pct']:+5.2f}% | Mv35 {r['mv35_pct']:+5.2f}% | MvCut {r['mv38_pct']:+5.2f}% | Ent {r['entry_px']:.2f}"
+                f"BUY > {r_trig:8.2f} | Gap {r['gap_pct']:+5.2f}% | Mv35 {r['mv35_pct']:+5.2f}% | MvCut {r['mv38_pct']:+5.2f}% | Ent {r['entry_px']:.2f}"
             )
     else:
         lines.append(f"STAND ASIDE TODAY — 0 qualifying stocks matched at {vp['cutoff_time']} IST.")
@@ -11096,7 +11260,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 if not res:
                     continue
                 sym, b1m, pstats, tmeta = res
-                rs_inputs[sym] = (b1m, tmeta)
+                rs_inputs[sym] = (b1m, tmeta, float((pstats or {}).get("v20") or 0.0))
                 ev = evaluate_volpace_range_fuel_stock(
                     sym,
                     b1m,
@@ -11114,7 +11278,9 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 continue
 
     ranked, all_rows = rank_volpace_range_fuel_candidates(all_rows)
-    # Additive RoomLeft x SustainedVol table (isolated so existing logic can never be affected)
+    nifty_bias = None
+
+    # Additive RoomLeft x log(1+VolPace) table (isolated so existing logic can never be affected)
     room_susvol_ranked = None
     room_susvol_chop = None
     try:
@@ -11134,7 +11300,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                     except Exception:
                         continue
         rs_rows = []
-        for sym, (b1m, tmeta) in rs_inputs.items():
+        for sym, (b1m, tmeta, v20_val) in rs_inputs.items():
             m20 = max20_map.get(sym, 0.0)
             if m20 <= 0.0:
                 continue
@@ -11145,6 +11311,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 m20,
                 target_meta=tmeta,
                 cutoff_bar_min=eval_cutoff_bar_min,
+                v20=v20_val,
             )
             if r_ev:
                 rs_rows.append(r_ev)
@@ -11157,12 +11324,12 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
             ranked, vp_chop_removed = filter_volpace_chop(ranked, room_susvol_chop)
             if vp_chop_removed:
                 print(
-                    f"[CHOP Filter] Removed from BOTH tables (VolPace UP & RoomLeft x SusVol Top 15): "
+                    f"[CHOP Filter] Removed from BOTH tables (VolPace UP & RoomLeft x logVP Top 15): "
                     f"{', '.join(vp_chop_removed)}",
                     flush=True,
                 )
     except Exception as _rs_err:
-        print(f"[RoomLeft x SusVol] [warn] Skipped additive table ({_rs_err})", flush=True)
+        print(f"[RoomLeft x logVP] [warn] Skipped additive table ({_rs_err})", flush=True)
         room_susvol_ranked = None
         room_susvol_chop = None
 
@@ -11170,7 +11337,9 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
         f"[VolPace {vp['cutoff_time']}] Evaluated {len(all_rows)}/{len(targets)} F&O stocks in {time.time() - t0:.1f}s -> {len(ranked)} qualifier(s).",
         flush=True,
     )
-    print_volpace_range_fuel_report(ranked, len(all_rows), snap_label, all_rows=all_rows, params=vp)
+    print_volpace_range_fuel_report(
+        ranked, len(all_rows), snap_label, all_rows=all_rows, params=vp, nifty_bias=nifty_bias,
+    )
     if room_susvol_ranked is not None:
         print_room_susvol_report(
             room_susvol_ranked, len(room_susvol_ranked), snap_label,
@@ -11180,6 +11349,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
     html_doc = build_volpace_range_fuel_html(
         ranked, len(all_rows), snap_label, params=vp,
         room_susvol_ranked=room_susvol_ranked, room_susvol_chop=room_susvol_chop,
+        nifty_bias=nifty_bias,
     )
     if getattr(args, "save_html", True):
         out_path = getattr(args, "html_out", "") or "System7_v3_VolPace_RangeFuel.html"
@@ -11206,6 +11376,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 ranked, len(all_rows), snap_label, html_doc,
                 always_send=always_send, params=vp,
                 room_susvol_ranked=room_susvol_ranked, room_susvol_chop=room_susvol_chop,
+                nifty_bias=nifty_bias,
             )
             sent_tg = send_volpace_telegram(ranked, len(all_rows), snap_label, params=vp)
             if (sent_email or sent_tg) and use_cache and is_live_today:
