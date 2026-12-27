@@ -10169,6 +10169,8 @@ def evaluate_room_susvol_stock(
         "chg_pct": round(chg_pct, 2),
         "open_px": round(o0, 2),
         "entry_px": round(c_cut, 2),
+        "lo38_px": round(lo, 2),
+        "short_trigger_px": round(lo, 2),
         "ltp": round(ltp, 2),
         "ltp_time": _fmt_min(ltp_min),
         "post_ret_pct": round(post_ret_pct, 2),
@@ -10378,9 +10380,61 @@ def _fetch_max20_pct_for_target(
     return sym, m20
 
 
+_VP_CHIP_BASE = "display:inline-block;margin:0 6px 6px 0;padding:5px 10px;border-radius:8px;font-size:13px;line-height:1.35;"
+_VP_CHIP_DEFAULT = _VP_CHIP_BASE + "background-color:#1e293b;border:1px solid #475569;color:#f8fafc;"
+_VP_CHIP_ACCENT = _VP_CHIP_BASE + "background-color:#172554;border:1px solid #3b82f6;color:#dbeafe;"
+_VP_CHIP_GOOD = _VP_CHIP_BASE + "background-color:#052e16;border:1px solid #16a34a;color:#dcfce7;"
+_VP_CHIP_WARN = _VP_CHIP_BASE + "background-color:#422006;border:1px solid #d97706;color:#fef08a;"
+_VP_CHIP_BEAR = _VP_CHIP_BASE + "background-color:#450a0a;border:1px solid #dc2626;color:#fecaca;"
+
+
+def _vp_chip(label: str, value: str, tone: str = "default") -> str:
+    style_map = {
+        "default": (_VP_CHIP_DEFAULT, "#cbd5e1", "#f8fafc"),
+        "accent": (_VP_CHIP_ACCENT, "#93c5fd", "#eff6ff"),
+        "good": (_VP_CHIP_GOOD, "#86efac", "#f0fdf4"),
+        "warn": (_VP_CHIP_WARN, "#fcd34d", "#fefce8"),
+        "bear": (_VP_CHIP_BEAR, "#fca5a5", "#fef2f2"),
+    }
+    box_style, lbl_col, val_col = style_map.get(tone, style_map["default"])
+    return (
+        f"<span class='chip {html_lib.escape(tone)}' style='{box_style}'>"
+        f"<b style='color:{lbl_col};font-weight:700;'>{label}</b>"
+        f"<span style='color:{val_col};'>{value}</span></span>"
+    )
+
+
+def _vp_chop_banner_html(chop_list, label: str) -> str:
+    if not chop_list:
+        return ""
+    return (
+        f"<div style='margin:0 0 12px;padding:9px 12px;background-color:#422006;"
+        f"border:1px solid #d97706;border-radius:8px;font-size:12px;color:#fef08a;line-height:1.45;'>"
+        f"<b style='color:#fcd34d;'>CHOP (removed from both tables &mdash; {label}):</b> "
+        f"<span style='color:#fef9c3;'>{html_lib.escape(', '.join(chop_list))}</span></div>"
+    )
+
+
+def _vp_th(label: str, align: str = "right") -> str:
+    return (
+        f"<th style='background-color:#1e293b;color:#e2e8f0;text-align:{align};"
+        f"padding:9px 8px;font-weight:700;font-size:12px;border-bottom:1px solid #334155;"
+        f"white-space:nowrap;'>{label}</th>"
+    )
+
+
+def _vp_td(content: str, align: str = "right", color: str = "#f1f5f9", bold: bool = False) -> str:
+    fw = "font-weight:700;" if bold else ""
+    num = "font-variant-numeric:tabular-nums;" if align == "right" else ""
+    return (
+        f"<td style='text-align:{align};padding:8px 8px;border-bottom:1px solid #1f2937;"
+        f"color:{color};font-size:12px;white-space:nowrap;{fw}{num}'>{content}</td>"
+    )
+
+
 def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, params=None, top_n: int = 15, chop_removed=None) -> str:
     """
-    Render a separate dark-themed HTML table for RoomLeft x log(1+VolPace) at the bottom of the email.
+    Render the uniform dark-themed Selloff-Day SHORT Watchlist section (matching BUY layout & alignment).
     """
     vp = dict(_volpace_param_defaults(), **(params or {}))
     shown = list((room_susvol_ranked or [])[:max(1, int(top_n or 15))])
@@ -10388,80 +10442,157 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
     lb = int(vp["lookback_days"])
     has_post = any(r.get("_has_post_bars") for r in shown)
     chop_list = [str(s) for s in (chop_removed or []) if str(s).strip()]
-    chop_html = (
-        f"\n      <div style='margin:0 0 10px;padding:8px 10px;background:#422006;border:1px solid #d97706;"
-        f"border-radius:8px;font-size:12px;color:#fcd34d;'>"
-        f"<b>CHOP (removed &mdash; appeared in both VolPace UP &amp; RoomLeft&times;logVP DOWN):</b> "
-        f"{html_lib.escape(', '.join(chop_list))}</div>"
-        if chop_list
-        else ""
+    chop_html = _vp_chop_banner_html(
+        chop_list,
+        "conflicted between VolPace UP &amp; Short Watchlist Top 15",
+    )
+    watch_banner = (
+        "<div style='margin:0 0 12px;padding:10px 12px;background-color:#422006;"
+        "border:1px solid #f59e0b;border-left:4px solid #f59e0b;border-radius:8px;"
+        "font-size:13px;color:#fef08a;line-height:1.45;'>"
+        "<b style='color:#fde047;'>Watchlist only &mdash; NOT an automatic daily trade.</b> "
+        "<span style='color:#fef9c3;'>Use only on big market selloff days.</span></div>"
+    )
+    header_html = (
+        f"<div style='background-color:#1f1215;border:1px solid #7f1d1d;border-left:5px solid #ef4444;"
+        f"border-radius:10px;padding:12px 16px;margin-bottom:12px;'>"
+        f"<div style='font-size:16px;font-weight:800;color:#f8fafc;margin-bottom:4px;'>"
+        f"Selloff-Day SHORT Watchlist &middot; {cut_lbl} IST "
+        f"(Top {len(shown)} of {total_scanned})</div>"
+        f"<div style='font-size:12px;color:#fca5a5;line-height:1.45;'>"
+        f"Sort: Rm&times;logVP = RoomLeft &times; ln(1 + VolPace%) DESC &nbsp;|&nbsp; "
+        f"RoomLeft = Max{lb} &minus; Rng(09:15&ndash;{cut_lbl}) &nbsp;|&nbsp; "
+        f"Score = (Max{lb} + RoomLeft) &times; SusVol &nbsp;|&nbsp; Red only (Chg &lt; 0)</div>"
+        f"</div>"
     )
     if not shown:
-        return (
-            f"\n    <div style='margin-top:22px;padding-top:16px;border-top:1px solid #334155;'>"
-            f"\n      <div style='font-size:16px;font-weight:800;color:#f8fafc;margin-bottom:4px;'>"
-            f"Selloff-Day SHORT Watchlist (NOT an auto daily trade) &middot; {cut_lbl} IST (Top {int(top_n or 15)})</div>"
-            f"{chop_html}"
-            f"\n      <p class='empty'>No red non-chop stocks matched at {cut_lbl} IST.</p>"
-            f"\n    </div>"
+        empty_hero = (
+            f"<div class='hero-card' style='background-color:#111827;border:1px solid #64748b;"
+            f"border-left:5px solid #94a3b8;border-radius:12px;padding:16px 18px;margin-bottom:14px;'>"
+            f"<div style='font-size:11px;letter-spacing:0.08em;font-weight:700;color:#cbd5e1;margin-bottom:4px;'>"
+            f"SHORT WATCHLIST &middot; {cut_lbl} IST &middot; BIG SELLOFF DAYS ONLY</div>"
+            f"<div style='font-size:20px;font-weight:800;color:#f8fafc;margin-bottom:6px;'>"
+            f"NO SHORT WATCHLIST MATCH (0 Qualifiers)</div>"
+            f"<div style='font-size:13px;color:#cbd5e1;'>No red non-chop stocks matched at {cut_lbl} IST.</div>"
+            f"</div>"
         )
+        return (
+            f"\n    <div style='margin-top:26px;padding-top:18px;border-top:2px solid #334155;'>"
+            f"{header_html}{watch_banner}{empty_hero}{chop_html}</div>"
+        )
+
+    top1 = shown[0]
+    t1_sym = html_lib.escape(top1["symbol"])
+    t1_sec = html_lib.escape(top1["sector"])
+    t1_rm = float(top1.get("rm_log_vp") if top1.get("rm_log_vp") is not None else top1.get("score") or 0.0)
+    t1_vp = float(top1.get("vol_pace_pct") or 0.0)
+    t1_trig = float(
+        top1.get("short_trigger_px")
+        if top1.get("short_trigger_px") is not None
+        else top1.get("lo38_px") or top1["entry_px"]
+    )
+    t1_post_chip = (
+        _vp_chip(
+            f"Live LTP ({html_lib.escape(top1['ltp_time'])}): ",
+            f"{top1['ltp']:.2f} ({top1['post_ret_pct']:+.2f}% since {cut_lbl})",
+            "good" if float(top1.get("post_ret_pct") or 0.0) < 0.0 else "bear",
+        )
+        if top1.get("_has_post_bars")
+        else ""
+    )
+    short_hero_html = f"""
+      <div class="hero-card" style="background-color:#111827;border:1px solid #dc2626;border-left:5px solid #ef4444;border-radius:12px;padding:16px 18px;margin-bottom:14px;">
+        <div class="hero-tag" style="font-size:11px;letter-spacing:0.08em;font-weight:700;color:#fca5a5;margin-bottom:4px;">#1 SHORT WATCHLIST &middot; WATCHLIST ONLY (NOT AN AUTO DAILY TRADE) &middot; BIG SELLOFF DAYS ONLY</div>
+        <div class="hero-title" style="font-size:22px;font-weight:800;color:#ffffff;margin-bottom:10px;">{t1_sym} <span class="sec-badge" style="font-size:12px;font-weight:600;background-color:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:3px 8px;border-radius:6px;vertical-align:middle;">{t1_sec}</span></div>
+        <div class="chips" style="line-height:1.9;">
+          {_vp_chip("WATCH &lt; ", f"Rs.{t1_trig:.2f} (big selloff days only)", "bear")}
+          {_vp_chip("Rm&times;logVP: ", f"{t1_rm:.2f}", "accent")}
+          {_vp_chip("VolPace: ", f"{t1_vp:.1f}%", "default")}
+          {_vp_chip("RoomLeft: ", f"{top1['room_left_pct']:+.2f}%", "good" if float(top1.get('room_left_pct') or 0.0) >= 0.0 else "bear")}
+          {_vp_chip(f"Entry @{cut_lbl}: ", f"Rs.{top1['entry_px']:.2f}", "default")}
+          {_vp_chip(f"Max{lb}: ", f"{top1['max20_pct']:.2f}%", "default")}
+          {_vp_chip("Rng: ", f"{top1['rng_pct']:.2f}%", "default")}
+          {_vp_chip("SusVol: ", f"{top1['sustained_vol_pct']:.1f}%", "default")}
+          {_vp_chip("Score: ", f"{top1['score']:.2f}", "default")}
+          {_vp_chip("Chg: ", f"{top1['chg_pct']:+.2f}%", "bear" if float(top1.get('chg_pct') or 0.0) < 0.0 else "good")}
+          {_vp_chip("Status: ", "Watchlist only &mdash; NOT auto trade", "warn")}
+          {t1_post_chip}
+        </div>
+      </div>"""
+
     rows_html = []
     for r in shown:
-        row_cls = "top1-row" if r.get("is_top1") else ""
-        room_cls = "pos" if float(r.get("room_left_pct") or 0.0) >= 0.0 else "neg"
-        chg_cls = "pos" if float(r.get("chg_pct") or 0.0) >= 0.0 else "neg"
+        row_bg = "#3b0a0a" if r.get("is_top1") else "#111827"
+        room_col = "#4ade80" if float(r.get("room_left_pct") or 0.0) >= 0.0 else "#f87171"
+        chg_col = "#4ade80" if float(r.get("chg_pct") or 0.0) >= 0.0 else "#f87171"
         rm_log_vp = float(r.get("rm_log_vp") if r.get("rm_log_vp") is not None else r.get("score") or 0.0)
         vp_pct = float(r.get("vol_pace_pct") or 0.0)
-        extra_td = (
-            f"<td>{r['ltp']:.2f}</td><td class='{'pos' if float(r.get('post_ret_pct') or 0.0) >= 0.0 else 'neg'}'>{r['post_ret_pct']:+.2f}%</td>"
-            if has_post
-            else ""
+        trig_px = float(
+            r.get("short_trigger_px")
+            if r.get("short_trigger_px") is not None
+            else r.get("lo38_px") or r["entry_px"]
         )
+        if has_post:
+            post_col = "#4ade80" if float(r.get("post_ret_pct") or 0.0) < 0.0 else "#f87171"
+            extra_td = (
+                _vp_td(f"{r['ltp']:.2f}", "right", "#f1f5f9")
+                + _vp_td(f"{r['post_ret_pct']:+.2f}%", "right", post_col)
+            )
+        else:
+            extra_td = (
+                _vp_td(f"{r['open_px']:.2f}", "right", "#e2e8f0")
+                + _vp_td(f"{r['score']:.2f}", "right", "#cbd5e1")
+            )
         rows_html.append(
-            f"<tr class='{row_cls}'>"
-            f"<td><b>#{r['rank']}</b></td>"
-            f"<td><b>{html_lib.escape(r['symbol'])}</b></td>"
-            f"<td>{html_lib.escape(r['sector'])}</td>"
-            f"<td class='vp'><b>{rm_log_vp:.2f}</b></td>"
-            f"<td>{vp_pct:.1f}%</td>"
-            f"<td>{r['max20_pct']:.2f}%</td>"
-            f"<td>{r['rng_pct']:.2f}%</td>"
-            f"<td class='{room_cls}'>{r['room_left_pct']:+.2f}%</td>"
-            f"<td>{r['sustained_vol_pct']:.1f}%</td>"
-            f"<td>{r['score']:.2f}</td>"
-            f"<td class='{chg_cls}'>{r['chg_pct']:+.2f}%</td>"
-            f"<td><b>{r['entry_px']:.2f}</b></td>"
-            f"{extra_td}"
-            f"</tr>"
+            f"<tr style='background-color:{row_bg};'>"
+            + _vp_td(f"#{r['rank']}", "left", "#f8fafc", bold=True)
+            + _vp_td(html_lib.escape(r["symbol"]), "left", "#ffffff", bold=True)
+            + _vp_td(html_lib.escape(r["sector"]), "left", "#cbd5e1")
+            + _vp_td(f"{rm_log_vp:.2f}", "right", "#93c5fd", bold=True)
+            + _vp_td(f"{vp_pct:.1f}%", "right", "#f1f5f9")
+            + _vp_td(f"{trig_px:.2f}", "right", "#fca5a5", bold=True)
+            + _vp_td(f"{r['room_left_pct']:+.2f}%", "right", room_col)
+            + _vp_td(f"{r['max20_pct']:.2f}%", "right", "#e2e8f0")
+            + _vp_td(f"{r['rng_pct']:.2f}%", "right", "#e2e8f0")
+            + _vp_td(f"{r['sustained_vol_pct']:.1f}%", "right", "#e2e8f0")
+            + _vp_td(f"{r['chg_pct']:+.2f}%", "right", chg_col)
+            + _vp_td(f"{r['entry_px']:.2f}", "right", "#f8fafc", bold=True)
+            + extra_td
+            + "</tr>"
         )
-    extra_th = f"<th>LTP</th><th>Post-{cut_lbl}</th>" if has_post else ""
+    extra_th = (
+        _vp_th("LTP", "right") + _vp_th(f"Post-{cut_lbl}", "right")
+        if has_post
+        else _vp_th("Open", "right") + _vp_th("Score", "right")
+    )
     return f"""
-    <div style="margin-top:22px;padding-top:16px;border-top:1px solid #334155;">
-      <div style="font-size:16px;font-weight:800;color:#f8fafc;margin-bottom:4px;">Selloff-Day SHORT Watchlist &middot; {cut_lbl} IST (Top {len(shown)} of {total_scanned})</div>
-      <div style="font-size:12px;color:#fcd34d;margin-bottom:6px;">
-        <b>Watchlist only &mdash; NOT an automatic daily trade.</b> Use only on big market selloff days.
+    <div style="margin-top:26px;padding-top:18px;border-top:2px solid #334155;">
+      {header_html}
+      {watch_banner}
+      {short_hero_html}
+      {chop_html}
+      <div style="overflow-x:auto;border:1px solid #334155;border-radius:10px;background-color:#111827;">
+        <table style="width:100%;border-collapse:collapse;background-color:#111827;font-size:12px;color:#f1f5f9;">
+          <thead>
+            <tr>
+              {_vp_th("#", "left")}{_vp_th("Symbol", "left")}{_vp_th("Sector", "left")}
+              {_vp_th("Rm&times;logVP", "right")}{_vp_th("VolPace%", "right")}{_vp_th("Watch &lt;", "right")}
+              {_vp_th("RoomLeft%", "right")}{_vp_th(f"Max{lb}%", "right")}{_vp_th("Rng%", "right")}
+              {_vp_th("SusVol%", "right")}{_vp_th("Chg%", "right")}{_vp_th(f"Entry@{cut_lbl}", "right")}{extra_th}
+            </tr>
+          </thead>
+          <tbody>{"".join(rows_html)}</tbody>
+        </table>
       </div>
-      <div style="font-size:12px;color:#93c5fd;margin-bottom:10px;">
-        Sort: Rm&times;logVP = RoomLeft &times; ln(1 + VolPace%) DESC &nbsp;|&nbsp;
-        RoomLeft = Max{lb} &minus; Rng(09:15&ndash;{cut_lbl}) &nbsp;|&nbsp;
-        Score = (Max{lb} + RoomLeft) &times; SusVol &nbsp;|&nbsp;
-        Red only (Chg &lt; 0) &amp; VolPace conflicts removed as CHOP (#1 highlighted)
-      </div>{chop_html}
-      <table>
-        <thead>
-          <tr>
-            <th>#</th><th>Symbol</th><th>Sector</th><th>Rm&times;logVP</th><th>VolPace%</th><th>Max{lb}%</th>
-            <th>Rng%</th><th>RoomLeft%</th><th>SusVol%</th><th>Score</th><th>Chg%</th><th>Entry@{cut_lbl}</th>{extra_th}
-          </tr>
-        </thead>
-        <tbody>{"".join(rows_html)}</tbody>
-      </table>
+      <div style="margin-top:10px;font-size:12px;color:#94a3b8;line-height:1.45;">
+        Note: Ranked by Rm&times;logVP = RoomLeft &times; ln(1 + VolPace%) DESC on red stocks (Chg@{cut_lbl} &lt; 0) with VolPace conflicts removed as CHOP. Watchlist only &mdash; NOT an automatic daily trade; use only on big market selloff days.
+      </div>
     </div>"""
 
 
 def format_room_susvol_text_section(room_susvol_ranked, total_scanned: int, params=None, top_n: int = 15, chop_removed=None) -> str:
     """
-    Plain-text bottom section for RoomLeft x log(1+VolPace) email body.
+    Plain-text bottom section for Selloff-Day SHORT Watchlist (mirrors BUY email layout).
     """
     vp = dict(_volpace_param_defaults(), **(params or {}))
     shown = list((room_susvol_ranked or [])[:max(1, int(top_n or 15))])
@@ -10469,81 +10600,144 @@ def format_room_susvol_text_section(room_susvol_ranked, total_scanned: int, para
     chop_list = [str(s) for s in (chop_removed or []) if str(s).strip()]
     lines = [
         "",
-        "-" * 88,
+        "=" * 100,
         f"SELLOFF-DAY SHORT WATCHLIST ({vp['cutoff_time']} IST) | Top {len(shown)} of {total_scanned}",
-        "Watchlist only - NOT an automatic daily trade (use only on big selloff days).",
+        "NOTICE: Watchlist only - NOT an automatic daily trade. Use only on big market selloff days.",
         f"Sort: Rm*logVP = RoomLeft * ln(1 + VolPace%) DESC | Red only (Chg<0) | VolPace conflicts removed as CHOP",
     ]
     if chop_list:
-        lines.append(f"CHOP (removed - in both VolPace UP & RoomLeft x logVP DOWN): {', '.join(chop_list)}")
+        lines.append(f"CHOP (removed from both tables - conflicted between VolPace UP & Short Watchlist Top 15): {', '.join(chop_list)}")
+    lines.append("")
     if not shown:
         lines.append(f"  No red non-chop stocks matched at {vp['cutoff_time']} IST.")
         return "\n".join(lines)
+    top1 = shown[0]
+    t1_rm = float(top1.get("rm_log_vp") if top1.get("rm_log_vp") is not None else top1.get("score") or 0.0)
+    t1_vp = float(top1.get("vol_pace_pct") or 0.0)
+    t1_trig = float(
+        top1.get("short_trigger_px")
+        if top1.get("short_trigger_px") is not None
+        else top1.get("lo38_px") or top1["entry_px"]
+    )
+    lines.append(
+        f"#1 SHORT WATCHLIST: {top1['symbol']} [{top1['sector']}] | WATCH < {t1_trig:.2f} (big selloff days only - NOT auto trade) | "
+        f"Rm*logVP {t1_rm:.2f} | VP {t1_vp:.1f}% | Room {top1['room_left_pct']:+.2f}% | Max{lb} {top1['max20_pct']:.2f}% | "
+        f"Rng {top1['rng_pct']:.2f}% | SusVol {top1['sustained_vol_pct']:.1f}% | Score {top1['score']:.2f} | "
+        f"Chg {top1['chg_pct']:+.2f}% | Entry @{vp['cutoff_time']} {top1['entry_px']:.2f}"
+    )
+    lines.append("")
     for r in shown:
         rm_log_vp = float(r.get("rm_log_vp") if r.get("rm_log_vp") is not None else r.get("score") or 0.0)
         vp_pct = float(r.get("vol_pace_pct") or 0.0)
-        post_part = f" | LTP {r['ltp']:.2f} ({r['post_ret_pct']:+.2f}%)" if r.get("_has_post_bars") else ""
+        trig_px = float(
+            r.get("short_trigger_px")
+            if r.get("short_trigger_px") is not None
+            else r.get("lo38_px") or r["entry_px"]
+        )
+        post_part = f" | LTP {r['ltp']:9.2f} ({r['post_ret_pct']:+6.2f}%)" if r.get("_has_post_bars") else ""
         lines.append(
-            f"  #{r['rank']:<2} {r['symbol']:<12} | RmLogVP {rm_log_vp:6.2f} | VP {vp_pct:5.1f}% | Max{lb} {r['max20_pct']:5.2f}% | "
-            f"Rng {r['rng_pct']:5.2f}% | Room {r['room_left_pct']:+6.2f}% | SusVol {r['sustained_vol_pct']:5.1f}% | "
-            f"Score {r['score']:5.2f} | Chg {r['chg_pct']:+6.2f}% | Ent {r['entry_px']:.2f}{post_part}"
+            f"  #{r['rank']:<2} {r['symbol']:<12} {r['sector'][:10]:<10} | Rm*logVP {rm_log_vp:6.2f} | VP {vp_pct:5.1f}% | "
+            f"WATCH < {trig_px:9.2f} | Room {r['room_left_pct']:+6.2f}% | Max{lb} {r['max20_pct']:5.2f}% | "
+            f"Rng {r['rng_pct']:5.2f}% | SusVol {r['sustained_vol_pct']:5.1f}% | Chg {r['chg_pct']:+6.2f}% | "
+            f"Ent {r['entry_px']:9.2f}{post_part}"
         )
     return "\n".join(lines)
 
 
 def print_room_susvol_report(room_susvol_ranked, total_scanned: int, snap_label: str, params=None, top_n: int = 15, chop_removed=None):
     """
-    Console bottom section for RoomLeft x log(1+VolPace) SHORT ranking.
+    Console bottom section for Selloff-Day SHORT Watchlist (uniform alignment with BUY report).
     """
     vp = dict(_volpace_param_defaults(), **(params or {}))
     shown = list((room_susvol_ranked or [])[:max(1, int(top_n or 15))])
     lb = int(vp["lookback_days"])
     chop_list = [str(s) for s in (chop_removed or []) if str(s).strip()]
-    sep = "=" * 108
+    sep = "=" * 124
+    dash = "-" * 124
     print(sep)
-    print(f"SELLOFF-DAY SHORT WATCHLIST ({vp['cutoff_time']} IST) | {snap_label} | Top {len(shown)} of {total_scanned}")
-    print("Watchlist only - NOT an automatic daily trade (use only on big selloff days).")
+    print(f"SELLOFF-DAY SHORT WATCHLIST ({vp['cutoff_time']} IST) | {snap_label}")
     print(
-        f"Sort: Rm*logVP = RoomLeft * ln(1 + VolPace%) DESC | "
-        f"Red only (Chg<0) | VolPace conflicts removed as CHOP"
+        f"Universe: {total_scanned} non-chop red stocks | Shown: Top {len(shown)} | "
+        f"Sort: Rm*logVP = RoomLeft * ln(1 + VolPace%) DESC | Red only (Chg<0)"
     )
+    print("NOTICE: Watchlist only - NOT an automatic daily trade. Use only on big market selloff days.")
     if chop_list:
-        print(f"CHOP (removed - in both VolPace UP & RoomLeft x logVP DOWN): {', '.join(chop_list)}")
+        print(f"CHOP (removed from both tables - conflicted between VolPace UP & Short Watchlist Top 15): {', '.join(chop_list)}")
     print(sep)
     if not shown:
         print(f"  No red non-chop stocks matched at {vp['cutoff_time']} IST.")
         print(sep + "\n")
         return
+
+    top1 = shown[0]
+    t1_rm = float(top1.get("rm_log_vp") if top1.get("rm_log_vp") is not None else top1.get("score") or 0.0)
+    t1_vp = float(top1.get("vol_pace_pct") or 0.0)
+    t1_trig = float(
+        top1.get("short_trigger_px")
+        if top1.get("short_trigger_px") is not None
+        else top1.get("lo38_px") or top1["entry_px"]
+    )
+    live_tag = (
+        f" | LTP {top1['ltp']:.2f} ({top1['post_ret_pct']:+.2f}% since {vp['cutoff_time']} @ {top1['ltp_time']})"
+        if top1.get("_has_post_bars")
+        else " (big selloff days only - NOT an automatic daily trade)"
+    )
+    print(
+        f"  >>> #1 SHORT WATCHLIST: {top1['symbol']} [{top1['sector']}] | "
+        f"WATCH < {t1_trig:.2f}{live_tag}"
+    )
+    print(
+        f"      Rm*logVP {t1_rm:.2f} | VolPace {t1_vp:.1f}% | RoomLeft {top1['room_left_pct']:+.2f}% | "
+        f"Entry @{vp['cutoff_time']} {top1['entry_px']:.2f} | Max{lb} {top1['max20_pct']:.2f}% | "
+        f"Rng {top1['rng_pct']:.2f}% | SusVol {top1['sustained_vol_pct']:.1f}% | Score {top1['score']:.2f} | Chg {top1['chg_pct']:+.2f}%"
+    )
+    print(dash)
     has_post = any(r.get("_has_post_bars") for r in shown)
     if has_post:
         print(
-            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<10} {'RMLOGVP':>7} {'VP%':>6} {'MAX' + str(lb) + '%':>7} {'RNG%':>6} "
-            f"{'ROOM%':>7} {'SUSV':>6} {'SCORE':>6} {'CHG%':>7} {'ENTRY':>9} {'LTP':>9} {'POST':>7}"
+            f"  {'#':<3} {'SYMBOL':<12} {'SECTOR':<11} {'RMLOGVP':>7} {'VP%':>6} {'WATCH <':>9} "
+            f"{'ROOM%':>7} {'MAX' + str(lb) + '%':>7} {'RNG%':>6} {'SUSV':>6} {'CHG%':>7} "
+            f"{'ENTRY':>9} {'LTP':>9} {'POST':>7}"
         )
         for r in shown:
             mark = "*" if r.get("is_top1") else " "
             rm_log_vp = float(r.get("rm_log_vp") if r.get("rm_log_vp") is not None else r.get("score") or 0.0)
             vp_pct = float(r.get("vol_pace_pct") or 0.0)
+            trig_px = float(
+                r.get("short_trigger_px")
+                if r.get("short_trigger_px") is not None
+                else r.get("lo38_px") or r["entry_px"]
+            )
+            rk_lbl = f"{mark}{r['rank']}"
             print(
-                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:10]:<10} "
-                f"{rm_log_vp:7.2f} {vp_pct:5.1f}% {r['max20_pct']:6.2f}% {r['rng_pct']:5.2f}% "
-                f"{r['room_left_pct']:+6.2f}% {r['sustained_vol_pct']:5.1f}% {r['score']:6.2f} "
-                f"{r['chg_pct']:+6.2f}% {r['entry_px']:9.2f} {r['ltp']:9.2f} {r['post_ret_pct']:+6.2f}%"
+                f"  {rk_lbl:<3} {r['symbol']:<12} {r['sector'][:11]:<11} "
+                f"{rm_log_vp:7.2f} {vp_pct:5.1f}% {trig_px:9.2f} "
+                f"{r['room_left_pct']:+6.2f}% {r['max20_pct']:6.2f}% {r['rng_pct']:5.2f}% "
+                f"{r['sustained_vol_pct']:5.1f}% {r['chg_pct']:+6.2f}% "
+                f"{r['entry_px']:9.2f} {r['ltp']:9.2f} {r['post_ret_pct']:+6.2f}%"
             )
     else:
         print(
-            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<10} {'RMLOGVP':>7} {'VP%':>6} {'MAX' + str(lb) + '%':>7} {'RNG%':>6} "
-            f"{'ROOM%':>7} {'SUSV':>6} {'SCORE':>6} {'CHG%':>7} {'ENTRY':>9} {'OPEN':>9}"
+            f"  {'#':<3} {'SYMBOL':<12} {'SECTOR':<11} {'RMLOGVP':>7} {'VP%':>6} {'WATCH <':>9} "
+            f"{'ROOM%':>7} {'MAX' + str(lb) + '%':>7} {'RNG%':>6} {'SUSV':>6} {'CHG%':>7} "
+            f"{'ENTRY':>9} {'OPEN':>9} {'SCORE':>6}"
         )
         for r in shown:
             mark = "*" if r.get("is_top1") else " "
             rm_log_vp = float(r.get("rm_log_vp") if r.get("rm_log_vp") is not None else r.get("score") or 0.0)
             vp_pct = float(r.get("vol_pace_pct") or 0.0)
+            trig_px = float(
+                r.get("short_trigger_px")
+                if r.get("short_trigger_px") is not None
+                else r.get("lo38_px") or r["entry_px"]
+            )
+            rk_lbl = f"{mark}{r['rank']}"
             print(
-                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:10]:<10} "
-                f"{rm_log_vp:7.2f} {vp_pct:5.1f}% {r['max20_pct']:6.2f}% {r['rng_pct']:5.2f}% "
-                f"{r['room_left_pct']:+6.2f}% {r['sustained_vol_pct']:5.1f}% {r['score']:6.2f} "
-                f"{r['chg_pct']:+6.2f}% {r['entry_px']:9.2f} {r['open_px']:9.2f}"
+                f"  {rk_lbl:<3} {r['symbol']:<12} {r['sector'][:11]:<11} "
+                f"{rm_log_vp:7.2f} {vp_pct:5.1f}% {trig_px:9.2f} "
+                f"{r['room_left_pct']:+6.2f}% {r['max20_pct']:6.2f}% {r['rng_pct']:5.2f}% "
+                f"{r['sustained_vol_pct']:5.1f}% {r['chg_pct']:+6.2f}% "
+                f"{r['entry_px']:9.2f} {r['open_px']:9.2f} {r['score']:6.2f}"
             )
     print(sep + "\n")
 
@@ -10728,17 +10922,21 @@ def _prompt_volpace_parameters_if_requested(args):
     return args
 
 
-def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str, all_rows=None, params=None, nifty_bias=None):
+def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str, all_rows=None, params=None, nifty_bias=None, chop_removed=None):
     vp = dict(_volpace_param_defaults(), **(params or {}))
-    sep = "=" * 108
+    chop_list = [str(s) for s in (chop_removed or []) if str(s).strip()]
+    sep = "=" * 124
+    dash = "-" * 124
     print(f"\n{sep}")
-    print(f"VOLPACE + RANGE FUEL ({vp['cutoff_time']} IST EXCLUSIVE) | {snap_label}")
+    print(f"VOLPACE + RANGE FUEL — BUY TABLE ({vp['cutoff_time']} IST EXCLUSIVE) | {snap_label}")
     print(
         f"Universe: {total_scanned} NSE F&O Stocks | Qualifiers: {len(ranked)} | "
         f"Gates: |Gap|<={vp['max_abs_gap_pct']:.2f}%, C@{vp['c35_time']}>O0 & C@{vp['cutoff_time']}>O0, "
         f"Fuel>{vp['min_range_fuel_pct']:.1f}% ({vp['lookback_days']}d) | Sort: VolPace% DESC"
     )
-    print("Rule: Enter ONLY if price breaks above Morning High (BUY >) before 10:30 IST. No break = NO TRADE.")
+    print("RULE: Enter ONLY if price breaks above Morning High (BUY >) before 10:30 IST. No break = NO TRADE.")
+    if chop_list:
+        print(f"CHOP (removed from both tables - conflicted between VolPace UP & Short Watchlist Top 15): {', '.join(chop_list)}")
     print(sep)
     if not ranked:
         print(f"  STAND ASIDE — 0 stocks passed both VolPace+Momentum (Gate 1) & Unspent Range Fuel (Gate 2) at {vp['cutoff_time']}.")
@@ -10775,35 +10973,37 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
     print(
         f"      VolPace {top1['vol_pace_pct']:.1f}% | Fuel {top1['range_fuel_pct']:.1f}% | "
         f"Entry @{vp['cutoff_time']} {top1['entry_px']:.2f} | Gap {top1['gap_pct']:+.2f}% | "
-        f"Mv@{vp['c35_time']} {top1['mv35_pct']:+.2f}% -> Mv@{vp['cutoff_time']} {top1['mv38_pct']:+.2f}%"
+        f"Mv@{vp['c35_time']} {top1['mv35_pct']:+.2f}% -> Mv@{vp['cutoff_time']} {top1['mv38_pct']:+.2f}% | ADR{vp['lookback_days']} {top1['adr20_pct']:.2f}%"
     )
-    print("-" * 108)
+    print(dash)
     has_post = any(r.get("_has_post_bars") for r in ranked)
     if has_post:
         print(
-            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<10} {'VOLPACE':>7} {'FUEL%':>6} {'BUY >':>9} "
-            f"{'GAP%':>7} {'MV@35':>7} {'MV@CUT':>7} {'LTP':>9} {'POST':>7} {'TRIG':>8}"
+            f"  {'#':<3} {'SYMBOL':<12} {'SECTOR':<11} {'VOLPACE':>7} {'FUEL%':>6} {'BUY >':>9} "
+            f"{'GAP%':>7} {'MV@35':>7} {'MV@CUT':>7} {'ENTRY':>9} {'LTP':>9} {'POST':>7} {'TRIG':>8}"
         )
         for r in ranked[:15]:
             mark = "*" if r.get("is_top1") else " "
             trig_px = float(r.get("buy_trigger_px") if r.get("buy_trigger_px") is not None else r.get("hi38_px") or r["entry_px"])
             trig_lbl = r["trigger_time"] if r.get("trigger_hit") else "NO"
+            rk_lbl = f"{mark}{r['rank']}"
             print(
-                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:10]:<10} "
+                f"  {rk_lbl:<3} {r['symbol']:<12} {r['sector'][:11]:<11} "
                 f"{r['vol_pace_pct']:6.1f}% {r['range_fuel_pct']:5.1f}% {trig_px:9.2f} "
                 f"{r['gap_pct']:+6.2f}% {r['mv35_pct']:+6.2f}% {r['mv38_pct']:+6.2f}% "
-                f"{r['ltp']:9.2f} {r['post_ret_pct']:+6.2f}% {trig_lbl:>8}"
+                f"{r['entry_px']:9.2f} {r['ltp']:9.2f} {r['post_ret_pct']:+6.2f}% {trig_lbl:>8}"
             )
     else:
         print(
-            f"  {'#':>2} {'SYMBOL':<12} {'SECTOR':<10} {'VOLPACE':>7} {'FUEL%':>6} {'BUY >':>9} "
+            f"  {'#':<3} {'SYMBOL':<12} {'SECTOR':<11} {'VOLPACE':>7} {'FUEL%':>6} {'BUY >':>9} "
             f"{'GAP%':>7} {'MV@35':>7} {'MV@CUT':>7} {'ENTRY':>9} {'OPEN':>9} {'ADR%':>6}"
         )
         for r in ranked[:15]:
             mark = "*" if r.get("is_top1") else " "
             trig_px = float(r.get("buy_trigger_px") if r.get("buy_trigger_px") is not None else r.get("hi38_px") or r["entry_px"])
+            rk_lbl = f"{mark}{r['rank']}"
             print(
-                f" {mark}{r['rank']:>2} {r['symbol']:<12} {r['sector'][:10]:<10} "
+                f"  {rk_lbl:<3} {r['symbol']:<12} {r['sector'][:11]:<11} "
                 f"{r['vol_pace_pct']:6.1f}% {r['range_fuel_pct']:5.1f}% {trig_px:9.2f} "
                 f"{r['gap_pct']:+6.2f}% {r['mv35_pct']:+6.2f}% {r['mv38_pct']:+6.2f}% "
                 f"{r['entry_px']:9.2f} {r['open_px']:9.2f} {r['adr20_pct']:5.2f}%"
@@ -10813,7 +11013,30 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
 
 def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, backtest_summary: dict = None, params=None, room_susvol_ranked=None, room_susvol_chop=None, nifty_bias=None) -> str:
     vp = dict(_volpace_param_defaults(), **(params or {}))
+    cut_lbl = html_lib.escape(vp["cutoff_time"])
+    c35_lbl = html_lib.escape(vp["c35_time"])
+    lb = int(vp["lookback_days"])
     has_post = any(r.get("_has_post_bars") for r in (ranked or []))
+
+    buy_header_html = (
+        f"<div style='background-color:#0f172a;border:1px solid #1e3a8a;border-left:5px solid #3b82f6;"
+        f"border-radius:10px;padding:12px 16px;margin-bottom:12px;'>"
+        f"<div style='font-size:16px;font-weight:800;color:#f8fafc;margin-bottom:4px;'>"
+        f"VolPace + Range Fuel &middot; BUY Table &middot; {cut_lbl} IST "
+        f"(Qualifiers: {len(ranked or [])} of {total_scanned})</div>"
+        f"<div style='font-size:12px;color:#93c5fd;line-height:1.45;'>"
+        f"Sort: VolPace% DESC &nbsp;|&nbsp; Gates: |Gap| &le; {vp['max_abs_gap_pct']:.2f}%, "
+        f"C@{c35_lbl} &gt; O0 &amp; C@{cut_lbl} &gt; O0, Fuel &gt; {vp['min_range_fuel_pct']:.1f}% ({lb}d)</div>"
+        f"</div>"
+    )
+    buy_rule_banner = (
+        "<div style='margin:0 0 12px;padding:10px 12px;background-color:#0c2240;"
+        "border:1px solid #2563eb;border-left:4px solid #3b82f6;border-radius:8px;"
+        "font-size:13px;color:#dbeafe;line-height:1.45;'>"
+        "<b style='color:#93c5fd;'>Trigger rule:</b> "
+        "<span style='color:#eff6ff;'>Enter ONLY if price breaks above Morning High (BUY &gt;) before 10:30 IST. No break = NO TRADE.</span></div>"
+    )
+
     if ranked:
         top1 = ranked[0]
         top_sym = html_lib.escape(top1["symbol"])
@@ -10821,107 +11044,123 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
         t1_trig = float(top1.get("buy_trigger_px") if top1.get("buy_trigger_px") is not None else top1.get("hi38_px") or top1["entry_px"])
         if top1.get("_has_post_bars"):
             trig_chip = (
-                f"<span class='chip good'><b>Triggered {html_lib.escape(top1.get('trigger_time', ''))}</b>: {top1['trigger_ret_pct']:+.2f}% from {t1_trig:.2f}</span>"
+                _vp_chip(
+                    f"Triggered {html_lib.escape(top1.get('trigger_time', ''))}: ",
+                    f"{top1['trigger_ret_pct']:+.2f}% from {t1_trig:.2f}",
+                    "good",
+                )
                 if top1.get("trigger_hit")
-                else f"<span class='chip'><b>Trigger (10:30)</b>: NOT HIT &mdash; NO TRADE</span>"
+                else _vp_chip("Trigger (10:30): ", "NOT HIT &mdash; NO TRADE", "warn")
             )
             post_chip = (
-                f"<span class='chip'><b>Live LTP ({html_lib.escape(top1['ltp_time'])})</b>: "
-                f"{top1['ltp']:.2f} ({top1['post_ret_pct']:+.2f}% since {html_lib.escape(vp['cutoff_time'])})</span>"
-                f"{trig_chip}"
+                _vp_chip(
+                    f"Live LTP ({html_lib.escape(top1['ltp_time'])}): ",
+                    f"{top1['ltp']:.2f} ({top1['post_ret_pct']:+.2f}% since {cut_lbl})",
+                    "good" if float(top1.get("post_ret_pct") or 0.0) >= 0.0 else "bear",
+                )
+                + trig_chip
             )
         else:
             post_chip = ""
         hero_html = f"""
-        <div class="hero-card">
-          <div class="hero-tag">#1 BUY PICK &middot; HIGHEST VOLPACE &middot; WAIT FOR MORNING HIGH BREAK</div>
-          <div class="hero-title">{top_sym} <span class="sec-badge">{top_sec}</span></div>
-          <div class="chips">
-            <span class="chip good"><b>BUY &gt;</b> Rs.{t1_trig:.2f} (valid till 10:30 &mdash; else NO TRADE)</span>
-            <span class="chip accent"><b>VolPace</b>: {top1['vol_pace_pct']:.1f}%</span>
-            <span class="chip good"><b>Range Fuel Left</b>: {top1['range_fuel_pct']:.1f}%</span>
-            <span class="chip"><b>Entry @{html_lib.escape(vp['cutoff_time'])}</b>: Rs.{top1['entry_px']:.2f}</span>
-            <span class="chip"><b>Gap</b>: {top1['gap_pct']:+.2f}%</span>
-            <span class="chip"><b>Mv @{html_lib.escape(vp['c35_time'])}</b>: {top1['mv35_pct']:+.2f}%</span>
-            <span class="chip"><b>Mv @{html_lib.escape(vp['cutoff_time'])}</b>: {top1['mv38_pct']:+.2f}%</span>
-            <span class="chip"><b>ADR{vp['lookback_days']}</b>: {top1['adr20_pct']:.2f}%</span>
+        <div class="hero-card" style="background-color:#111827;border:1px solid #2563eb;border-left:5px solid #3b82f6;border-radius:12px;padding:16px 18px;margin-bottom:14px;">
+          <div class="hero-tag" style="font-size:11px;letter-spacing:0.08em;font-weight:700;color:#60a5fa;margin-bottom:4px;">#1 BUY PICK &middot; HIGHEST VOLPACE &middot; WAIT FOR MORNING HIGH BREAK</div>
+          <div class="hero-title" style="font-size:22px;font-weight:800;color:#ffffff;margin-bottom:10px;">{top_sym} <span class="sec-badge" style="font-size:12px;font-weight:600;background-color:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:3px 8px;border-radius:6px;vertical-align:middle;">{top_sec}</span></div>
+          <div class="chips" style="line-height:1.9;">
+            {_vp_chip("BUY &gt; ", f"Rs.{t1_trig:.2f} (valid till 10:30 &mdash; else NO TRADE)", "good")}
+            {_vp_chip("VolPace: ", f"{top1['vol_pace_pct']:.1f}%", "accent")}
+            {_vp_chip("Range Fuel Left: ", f"{top1['range_fuel_pct']:.1f}%", "good")}
+            {_vp_chip(f"Entry @{cut_lbl}: ", f"Rs.{top1['entry_px']:.2f}", "default")}
+            {_vp_chip("Gap: ", f"{top1['gap_pct']:+.2f}%", "default")}
+            {_vp_chip(f"Mv @{c35_lbl}: ", f"{top1['mv35_pct']:+.2f}%", "default")}
+            {_vp_chip(f"Mv @{cut_lbl}: ", f"{top1['mv38_pct']:+.2f}%", "default")}
+            {_vp_chip(f"ADR{lb}: ", f"{top1['adr20_pct']:.2f}%", "default")}
             {post_chip}
           </div>
         </div>"""
     else:
         hero_html = f"""
-        <div class="hero-card stand-aside">
-          <div class="hero-tag">NO QUALIFYING STOCKS AT {html_lib.escape(vp['cutoff_time'])} IST</div>
-          <div class="hero-title">STAND ASIDE TODAY (0 Qualifiers)</div>
-          <div class="sub">No NSE F&amp;O stock simultaneously satisfied Flat Open + Green Momentum (Gate 1) and Positive Range Fuel Remaining (Gate 2).</div>
+        <div class="hero-card stand-aside" style="background-color:#111827;border:1px solid #64748b;border-left:5px solid #94a3b8;border-radius:12px;padding:16px 18px;margin-bottom:14px;">
+          <div class="hero-tag" style="font-size:11px;letter-spacing:0.08em;font-weight:700;color:#cbd5e1;margin-bottom:4px;">NO QUALIFYING STOCKS AT {cut_lbl} IST</div>
+          <div class="hero-title" style="font-size:20px;font-weight:800;color:#f8fafc;margin-bottom:6px;">STAND ASIDE TODAY (0 Qualifiers)</div>
+          <div class="sub" style="font-size:13px;color:#cbd5e1;">No NSE F&amp;O stock simultaneously satisfied Flat Open + Green Momentum (Gate 1) and Positive Range Fuel Remaining (Gate 2).</div>
         </div>"""
 
     rows_html = []
     for r in (ranked or []):
-        row_cls = "top1-row" if r.get("is_top1") else ""
+        row_bg = "#172554" if r.get("is_top1") else "#111827"
         trig_px = float(r.get("buy_trigger_px") if r.get("buy_trigger_px") is not None else r.get("hi38_px") or r["entry_px"])
+        gap_col = "#4ade80" if float(r.get("gap_pct") or 0.0) >= 0.0 else "#f87171"
         if has_post:
-            trig_td = (
-                f"<td class='pos'>{html_lib.escape(r.get('trigger_time', 'YES'))}</td>"
+            post_col = "#4ade80" if float(r.get("post_ret_pct") or 0.0) >= 0.0 else "#f87171"
+            trig_cell = (
+                _vp_td(html_lib.escape(r.get("trigger_time", "YES")), "right", "#4ade80", bold=True)
                 if r.get("trigger_hit")
-                else "<td>NO</td>"
+                else _vp_td("NO", "right", "#94a3b8")
             )
-            post_td = f"<td>{r['ltp']:.2f}</td><td class='{'pos' if r['post_ret_pct'] >= 0 else 'neg'}'>{r['post_ret_pct']:+.2f}%</td>{trig_td}"
+            post_td = (
+                _vp_td(f"{r['ltp']:.2f}", "right", "#f1f5f9")
+                + _vp_td(f"{r['post_ret_pct']:+.2f}%", "right", post_col)
+                + trig_cell
+            )
         else:
-            post_td = f"<td>{r['open_px']:.2f}</td><td>{r['adr20_pct']:.2f}%</td>"
+            post_td = (
+                _vp_td(f"{r['open_px']:.2f}", "right", "#e2e8f0")
+                + _vp_td(f"{r['adr20_pct']:.2f}%", "right", "#cbd5e1")
+            )
         rows_html.append(
-            f"<tr class='{row_cls}'>"
-            f"<td><b>#{r['rank']}</b></td>"
-            f"<td><b>{html_lib.escape(r['symbol'])}</b></td>"
-            f"<td>{html_lib.escape(r['sector'])}</td>"
-            f"<td class='vp'><b>{r['vol_pace_pct']:.1f}%</b></td>"
-            f"<td class='pos'>{r['range_fuel_pct']:.1f}%</td>"
-            f"<td class='pos'><b>{trig_px:.2f}</b></td>"
-            f"<td>{r['gap_pct']:+.2f}%</td>"
-            f"<td class='pos'>{r['mv35_pct']:+.2f}%</td>"
-            f"<td class='pos'>{r['mv38_pct']:+.2f}%</td>"
-            f"<td>{r['entry_px']:.2f}</td>"
-            f"{post_td}"
-            f"</tr>"
+            f"<tr style='background-color:{row_bg};'>"
+            + _vp_td(f"#{r['rank']}", "left", "#f8fafc", bold=True)
+            + _vp_td(html_lib.escape(r["symbol"]), "left", "#ffffff", bold=True)
+            + _vp_td(html_lib.escape(r["sector"]), "left", "#cbd5e1")
+            + _vp_td(f"{r['vol_pace_pct']:.1f}%", "right", "#93c5fd", bold=True)
+            + _vp_td(f"{r['range_fuel_pct']:.1f}%", "right", "#4ade80")
+            + _vp_td(f"{trig_px:.2f}", "right", "#86efac", bold=True)
+            + _vp_td(f"{r['gap_pct']:+.2f}%", "right", gap_col)
+            + _vp_td(f"{r['mv35_pct']:+.2f}%", "right", "#4ade80")
+            + _vp_td(f"{r['mv38_pct']:+.2f}%", "right", "#4ade80")
+            + _vp_td(f"{r['entry_px']:.2f}", "right", "#f8fafc", bold=True)
+            + post_td
+            + "</tr>"
         )
 
     extra_cols = (
-        f"<th>LTP</th><th>Post-{html_lib.escape(vp['cutoff_time'])}</th><th>Hit&lt;10:30</th>"
+        _vp_th("LTP", "right") + _vp_th(f"Post-{cut_lbl}", "right") + _vp_th("Hit&lt;10:30", "right")
         if has_post
-        else f"<th>Open</th><th>ADR{vp['lookback_days']}%</th>"
+        else _vp_th("Open", "right") + _vp_th(f"ADR{lb}%", "right")
     )
     table_html = (
         f"""
-        <table>
-          <thead>
-            <tr>
-              <th>#</th><th>Symbol</th><th>Sector</th><th>VolPace%</th><th>Fuel Left</th><th>Buy &gt; (10:30)</th>
-              <th>Gap%</th><th>Mv@{html_lib.escape(vp['c35_time'])}</th><th>Mv@{html_lib.escape(vp['cutoff_time'])}</th><th>Entry@{html_lib.escape(vp['cutoff_time'])}</th>{extra_cols}
-            </tr>
-          </thead>
-          <tbody>{"".join(rows_html)}</tbody>
-        </table>"""
+        <div style="overflow-x:auto;border:1px solid #334155;border-radius:10px;background-color:#111827;">
+          <table style="width:100%;border-collapse:collapse;background-color:#111827;font-size:12px;color:#f1f5f9;">
+            <thead>
+              <tr>
+                {_vp_th("#", "left")}{_vp_th("Symbol", "left")}{_vp_th("Sector", "left")}
+                {_vp_th("VolPace%", "right")}{_vp_th("Fuel Left", "right")}{_vp_th("Buy &gt; (10:30)", "right")}
+                {_vp_th("Gap%", "right")}{_vp_th(f"Mv@{c35_lbl}", "right")}{_vp_th(f"Mv@{cut_lbl}", "right")}
+                {_vp_th(f"Entry@{cut_lbl}", "right")}{extra_cols}
+              </tr>
+            </thead>
+            <tbody>{"".join(rows_html)}</tbody>
+          </table>
+        </div>"""
         if rows_html
-        else f"<p class='empty'>0 qualifiers matched at {html_lib.escape(vp['cutoff_time'])} IST.</p>"
+        else f"<p class='empty' style='color:#94a3b8;font-size:13px;'>0 qualifiers matched at {cut_lbl} IST.</p>"
     )
 
     bt_html = ""
     if isinstance(backtest_summary, dict) and backtest_summary.get("text"):
         bt_html = f"""
-        <div class="bt-box">
-          <div class="bt-title">VolPace + Range Fuel Backtest Summary</div>
-          <pre>{html_lib.escape(backtest_summary['text'])}</pre>
+        <div class="bt-box" style="margin-top:16px;background-color:#0f172a;border:1px solid #334155;border-radius:10px;padding:14px;">
+          <div class="bt-title" style="font-weight:700;color:#93c5fd;margin-bottom:8px;">VolPace + Range Fuel Backtest Summary</div>
+          <pre style="margin:0;white-space:pre-wrap;font-size:12px;color:#e2e8f0;">{html_lib.escape(backtest_summary['text'])}</pre>
         </div>"""
 
     nifty_html = ""
     vp_chop_list = [str(s) for s in (room_susvol_chop or []) if str(s).strip()]
-    vp_chop_html = (
-        f"<div style='margin:0 0 12px;padding:8px 10px;background:#422006;border:1px solid #d97706;"
-        f"border-radius:8px;font-size:12px;color:#fcd34d;'>"
-        f"<b>CHOP (removed from both tables &mdash; conflicted between VolPace UP &amp; Short Watchlist Top 15):</b> "
-        f"{html_lib.escape(', '.join(vp_chop_list))}</div>"
-        if vp_chop_list
-        else ""
+    vp_chop_html = _vp_chop_banner_html(
+        vp_chop_list,
+        "conflicted between VolPace UP &amp; Short Watchlist Top 15",
     )
 
     room_susvol_html = (
@@ -10935,49 +11174,49 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>VolPace + Range Fuel {html_lib.escape(vp['cutoff_time'])} | {html_lib.escape(snap_label)}</title>
+<title>VolPace + Range Fuel {cut_lbl} | {html_lib.escape(snap_label)}</title>
 <style>
-  body {{ margin:0; padding:18px; background:#0b1220; color:#e5e7eb; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
-  .wrap {{ max-width:1040px; margin:0 auto; }}
-  .header {{ background:linear-gradient(135deg,#0f172a,#172554); border:1px solid #1e3a8a; border-radius:12px; padding:16px 20px; margin-bottom:14px; }}
+  body {{ margin:0; padding:18px; background-color:#0b1220; color:#f1f5f9; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }}
+  .wrap {{ max-width:1080px; margin:0 auto; }}
+  .header {{ background-color:#0f172a; background-image:linear-gradient(135deg,#0f172a,#172554); border:1px solid #1e3a8a; border-radius:12px; padding:16px 20px; margin-bottom:16px; }}
   .header h1 {{ margin:0 0 6px; font-size:20px; color:#f8fafc; }}
-  .meta {{ font-size:13px; color:#93c5fd; }}
-  .hero-card {{ background:#111827; border:1px solid #2563eb; border-left:5px solid #3b82f6; border-radius:12px; padding:16px 18px; margin-bottom:16px; }}
+  .meta {{ font-size:13px; color:#bfdbfe; }}
+  .hero-card {{ background-color:#111827; border:1px solid #2563eb; border-left:5px solid #3b82f6; border-radius:12px; padding:16px 18px; margin-bottom:14px; }}
   .hero-card.stand-aside {{ border-color:#64748b; border-left-color:#94a3b8; }}
   .hero-tag {{ font-size:11px; letter-spacing:0.08em; font-weight:700; color:#60a5fa; margin-bottom:4px; }}
   .hero-title {{ font-size:22px; font-weight:800; color:#ffffff; margin-bottom:10px; }}
-  .sec-badge {{ font-size:12px; font-weight:600; background:#1e293b; color:#cbd5e1; padding:3px 8px; border-radius:6px; vertical-align:middle; }}
-  .chips {{ display:flex; flex-wrap:wrap; gap:8px; }}
-  .chip {{ background:#1e293b; border:1px solid #334155; padding:5px 10px; border-radius:8px; font-size:13px; }}
-  .chip.accent {{ background:#172554; border-color:#3b82f6; color:#93c5fd; }}
-  .chip.good {{ background:#052e16; border-color:#16a34a; color:#86efac; }}
-  table {{ width:100%; border-collapse:collapse; background:#111827; border-radius:10px; overflow:hidden; border:1px solid #1f2937; font-size:13px; }}
-  th {{ background:#1e293b; color:#cbd5e1; text-align:left; padding:10px 8px; font-weight:700; border-bottom:1px solid #334155; }}
-  td {{ padding:9px 8px; border-bottom:1px solid #1f2937; color:#e5e7eb; }}
-  tr.top1-row {{ background:rgba(37,99,235,0.16); }}
-  td.vp {{ color:#60a5fa; }}
-  td.pos {{ color:#4ade80; }}
-  td.neg {{ color:#f87171; }}
-  .rules {{ margin-top:14px; font-size:12px; color:#94a3b8; }}
-  .bt-box {{ margin-top:16px; background:#0f172a; border:1px solid #334155; border-radius:10px; padding:14px; }}
+  .sec-badge {{ font-size:12px; font-weight:600; background-color:#1e293b; color:#e2e8f0; border:1px solid #334155; padding:3px 8px; border-radius:6px; vertical-align:middle; }}
+  .chips {{ line-height:1.9; }}
+  .chip {{ display:inline-block; margin:0 6px 6px 0; background-color:#1e293b; border:1px solid #475569; color:#f8fafc; padding:5px 10px; border-radius:8px; font-size:13px; }}
+  .chip.accent {{ background-color:#172554; border-color:#3b82f6; color:#dbeafe; }}
+  .chip.good {{ background-color:#052e16; border-color:#16a34a; color:#dcfce7; }}
+  .chip.warn {{ background-color:#422006; border-color:#d97706; color:#fef08a; }}
+  .chip.bear {{ background-color:#450a0a; border-color:#dc2626; color:#fecaca; }}
+  table {{ width:100%; border-collapse:collapse; background-color:#111827; font-size:12px; color:#f1f5f9; }}
+  th {{ background-color:#1e293b; color:#e2e8f0; padding:9px 8px; font-weight:700; border-bottom:1px solid #334155; white-space:nowrap; }}
+  td {{ padding:8px 8px; border-bottom:1px solid #1f2937; color:#f1f5f9; white-space:nowrap; }}
+  .rules {{ margin-top:10px; font-size:12px; color:#94a3b8; line-height:1.45; }}
+  .bt-box {{ margin-top:16px; background-color:#0f172a; border:1px solid #334155; border-radius:10px; padding:14px; }}
   .bt-title {{ font-weight:700; color:#93c5fd; margin-bottom:8px; }}
   pre {{ margin:0; white-space:pre-wrap; font-size:12px; color:#e2e8f0; }}
   .sub, .empty {{ color:#94a3b8; font-size:13px; }}
 </style>
 </head>
-<body>
-  <div class="wrap">
-    <div class="header">
-      <h1>VolPace + Range Fuel · {html_lib.escape(vp['cutoff_time'])} IST Exclusive F&amp;O Scanner</h1>
-      <div class="meta">Snapshot: {html_lib.escape(snap_label)} | Scanned: {total_scanned} NSE F&amp;O Stocks | Qualifiers: {len(ranked)} | Mode: EXCLUSIVE (all other strategies disabled)</div>
+<body style="margin:0;padding:18px;background-color:#0b1220;color:#f1f5f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;">
+  <div class="wrap" style="max-width:1080px;margin:0 auto;">
+    <div class="header" style="background-color:#0f172a;border:1px solid #1e3a8a;border-radius:12px;padding:16px 20px;margin-bottom:16px;">
+      <h1 style="margin:0 0 6px;font-size:20px;color:#f8fafc;">VolPace + Range Fuel &middot; {cut_lbl} IST Exclusive F&amp;O Scanner</h1>
+      <div class="meta" style="font-size:13px;color:#bfdbfe;">Snapshot: {html_lib.escape(snap_label)} | Scanned: {total_scanned} NSE F&amp;O Stocks | Qualifiers: {len(ranked or [])} | Mode: EXCLUSIVE (all other strategies disabled)</div>
     </div>
     {nifty_html}
+    {buy_header_html}
+    {buy_rule_banner}
     {hero_html}
     {vp_chop_html}
     {table_html}
     {bt_html}
-    <div class="rules">
-      Rules: Strictly causal 09:15-{html_lib.escape(vp['cutoff_time'])} window (bars &lt; {html_lib.escape(vp['cutoff_time'])}). Gate 1: |Gap%| &lt;= {vp['max_abs_gap_pct']:.2f}%, Close@{html_lib.escape(vp['c35_time'])} &gt; Open &amp; Close@{html_lib.escape(vp['cutoff_time'])} &gt; Open. Gate 2: RangeFuelLeft% &gt; {vp['min_range_fuel_pct']:.1f}% vs {vp['lookback_days']}-day ADR. Ranked by simple VolPace%. <b>Trigger:</b> enter ONLY on break above Morning High (09:15&ndash;{html_lib.escape(vp['cutoff_time'])} High) before 10:30 IST; if not broken, NO TRADE.
+    <div class="rules" style="margin-top:10px;font-size:12px;color:#94a3b8;line-height:1.45;">
+      Rules: Strictly causal 09:15-{cut_lbl} window (bars &lt; {cut_lbl}). Gate 1: |Gap%| &le; {vp['max_abs_gap_pct']:.2f}%, Close@{c35_lbl} &gt; Open &amp; Close@{cut_lbl} &gt; Open. Gate 2: RangeFuelLeft% &gt; {vp['min_range_fuel_pct']:.1f}% vs {lb}-day ADR. Ranked by simple VolPace%. <b style="color:#cbd5e1;">Trigger:</b> enter ONLY on break above Morning High (09:15&ndash;{cut_lbl} High) before 10:30 IST; if not broken, NO TRADE.
     </div>
     {room_susvol_html}
   </div>
@@ -11060,30 +11299,30 @@ def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: st
         subj = f"[{vp['cutoff_time']} VolPace+Fuel] 0 Qualifiers — Stand Aside [{snap_label}]"
 
     lines = [
-        f"{vp['cutoff_time']} IST VolPace + Range Fuel Exclusive Scanner | {snap_label}",
+        "=" * 100,
+        f"VOLPACE + RANGE FUEL — BUY TABLE ({vp['cutoff_time']} IST EXCLUSIVE) | {snap_label}",
         f"Universe: {total_scanned} NSE F&O Stocks | Qualifiers: {len(ranked)}",
         f"Rules: |Gap| <= {vp['max_abs_gap_pct']:.2f}%, Close@{vp['c35_time']} > Open & Close@{vp['cutoff_time']} > Open, RangeFuelLeft% > {vp['min_range_fuel_pct']:.1f}% ({vp['lookback_days']}d) | Sort: VolPace% DESC",
         "Trigger Rule: Enter ONLY if price breaks above Morning High (BUY >) before 10:30 IST. No break = NO TRADE.",
-        "",
     ]
     vp_chop_list = [str(s) for s in (room_susvol_chop or []) if str(s).strip()]
     if vp_chop_list:
-        lines.append(f"CHOP (removed from both tables): {', '.join(vp_chop_list)}")
-        lines.append("")
+        lines.append(f"CHOP (removed from both tables - conflicted between VolPace UP & Short Watchlist Top 15): {', '.join(vp_chop_list)}")
+    lines.append("")
     if ranked:
         top1 = ranked[0]
         t1_trig = float(top1.get("buy_trigger_px") if top1.get("buy_trigger_px") is not None else top1.get("hi38_px") or top1["entry_px"])
         lines.append(
             f"#1 BUY PICK: {top1['symbol']} [{top1['sector']}] | BUY > {t1_trig:.2f} (valid till 10:30 IST - else NO TRADE) | "
             f"VP {top1['vol_pace_pct']:.1f}% | Fuel {top1['range_fuel_pct']:.1f}% | Entry @{vp['cutoff_time']} {top1['entry_px']:.2f} | "
-            f"Gap {top1['gap_pct']:+.2f}% | Mv@{vp['c35_time']} {top1['mv35_pct']:+.2f}% | Mv@{vp['cutoff_time']} {top1['mv38_pct']:+.2f}%"
+            f"Gap {top1['gap_pct']:+.2f}% | Mv@{vp['c35_time']} {top1['mv35_pct']:+.2f}% | Mv@{vp['cutoff_time']} {top1['mv38_pct']:+.2f}% | ADR{vp['lookback_days']} {top1['adr20_pct']:.2f}%"
         )
         lines.append("")
         for r in ranked[:15]:
             r_trig = float(r.get("buy_trigger_px") if r.get("buy_trigger_px") is not None else r.get("hi38_px") or r["entry_px"])
             lines.append(
-                f"  #{r['rank']} {r['symbol']:<12} | VP {r['vol_pace_pct']:5.1f}% | Fuel {r['range_fuel_pct']:5.1f}% | "
-                f"BUY > {r_trig:8.2f} | Gap {r['gap_pct']:+5.2f}% | Mv35 {r['mv35_pct']:+5.2f}% | MvCut {r['mv38_pct']:+5.2f}% | Ent {r['entry_px']:.2f}"
+                f"  #{r['rank']:<2} {r['symbol']:<12} {r['sector'][:10]:<10} | VP {r['vol_pace_pct']:5.1f}% | Fuel {r['range_fuel_pct']:5.1f}% | "
+                f"BUY > {r_trig:9.2f} | Gap {r['gap_pct']:+6.2f}% | Mv35 {r['mv35_pct']:+6.2f}% | MvCut {r['mv38_pct']:+6.2f}% | Ent {r['entry_px']:9.2f}"
             )
     else:
         lines.append(f"STAND ASIDE TODAY — 0 qualifying stocks matched at {vp['cutoff_time']} IST.")
@@ -11339,6 +11578,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
     )
     print_volpace_range_fuel_report(
         ranked, len(all_rows), snap_label, all_rows=all_rows, params=vp, nifty_bias=nifty_bias,
+        chop_removed=room_susvol_chop,
     )
     if room_susvol_ranked is not None:
         print_room_susvol_report(
