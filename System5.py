@@ -10939,6 +10939,271 @@ def _prompt_volpace_parameters_if_requested(args):
     return args
 
 
+_NIFTY_DAY_SIZE_THRESHOLD_PCT = 0.055
+_NIFTY_ENERGY_THRESHOLD_PCT = 0.045
+_NIFTY_ENERGY_START_MIN = 630  # 10:30 IST
+_NIFTY_ENERGY_WINDOW_BARS = 60
+
+
+def _fmt_min_hhmm(m: int) -> str:
+    return f"{int(m) // 60:02d}:{int(m) % 60:02d}"
+
+
+def compute_nifty_day_size_bias(bars, cutoff_bar_min: int = 577, target_date_str: str = ""):
+    """
+    Strictly causal NIFTY Big Day vs Slow Day + Live Energy Check at ANY run time.
+      1) Morning Day Size (09:16..min(09:37, cutoff)):
+           Avg 1m candle range (H-L)/O0 >= 0.055% (~14 pts @ 25,000) -> BIG DAY
+           Avg 1m candle range (H-L)/O0 <  0.055%                    -> SLOW DAY
+      2) Live Energy Check (whatever time scanner runs):
+           - Before 10:35 IST: Pending -> recheck at 11:30 (cutoff 0.045% ~11 pts)
+           - 10:35-11:29 IST : Bars from 10:30..cutoff vs 0.045%
+           - 11:30+ IST      : Last 60 completed 1m bars up to cutoff vs 0.045%
+             >= 0.045% -> ENERGY ALIVE | < 0.045% -> ENERGY DEAD
+    """
+    if not bars:
+        return None
+    cut_m = int(cutoff_bar_min)
+    sess_bars = []
+    for b in bars:
+        try:
+            sess = str(b.get("sess") or "")
+            if target_date_str and sess and sess != target_date_str:
+                continue
+            bm = int(b["min"])
+            if SESSION_OPEN_MIN <= bm <= cut_m:
+                sess_bars.append(b)
+        except Exception:
+            continue
+    if len(sess_bars) < 5:
+        return None
+    sess_bars.sort(key=lambda x: int(x["min"]))
+    o0 = float(sess_bars[0].get("o") or 0.0)
+    if o0 <= 0.0:
+        return None
+
+    # Anchor Big/Slow Day strictly to 09:16..09:37 (or cutoff if run earlier than 09:38)
+    morn_end_m = min(cut_m, SESSION_OPEN_MIN + 22)  # 555 + 22 = 577 (09:37)
+    pre = [b for b in sess_bars if SESSION_OPEN_MIN <= int(b["min"]) <= morn_end_m]
+    if len(pre) < 5:
+        pre = sess_bars[: min(len(sess_bars), 23)]
+    bars_after_open = pre[1:] if len(pre) > 1 else pre
+    ranges_pts = [max(0.0, float(b["h"]) - float(b["l"])) for b in bars_after_open]
+    if not ranges_pts:
+        return None
+    avg_pts = sum(ranges_pts) / len(ranges_pts)
+    avg_pct = (avg_pts / o0) * 100.0
+    thr_pct = _NIFTY_DAY_SIZE_THRESHOLD_PCT
+    thr_pts = (o0 * thr_pct) / 100.0
+    is_big = avg_pct >= thr_pct
+    win_lbl = f"{_fmt_min_hhmm(bars_after_open[0]['min'])}-{_fmt_min_hhmm(bars_after_open[-1]['min'])}"
+
+    # Time-aware Energy Check (strictly causal up to cut_m)
+    en_thr_pct = _NIFTY_ENERGY_THRESHOLD_PCT
+    en_thr_pts = (o0 * en_thr_pct) / 100.0
+    en_bars = [b for b in sess_bars if int(b["min"]) >= _NIFTY_ENERGY_START_MIN]
+    if len(en_bars) >= 5:
+        en_slice = en_bars[-_NIFTY_ENERGY_WINDOW_BARS:]
+        en_pts = sum(max(0.0, float(b["h"]) - float(b["l"])) for b in en_slice) / len(en_slice)
+        en_pct = (en_pts / o0) * 100.0
+        en_alive = en_pct >= en_thr_pct
+        en_win = f"{_fmt_min_hhmm(en_slice[0]['min'])}-{_fmt_min_hhmm(en_slice[-1]['min'])}"
+        energy = {
+            "status": "ALIVE" if en_alive else "DEAD",
+            "label": "ENERGY ALIVE" if en_alive else "ENERGY DEAD",
+            "is_alive": en_alive,
+            "is_pending": False,
+            "tone": "good" if en_alive else "warn",
+            "avg_pts": en_pts,
+            "avg_pct": en_pct,
+            "thr_pts": en_thr_pts,
+            "thr_pct": en_thr_pct,
+            "bars_used": len(en_slice),
+            "window_label": en_win,
+            "ratio_vs_morn": (en_pct / avg_pct) if avg_pct > 0.0 else 0.0,
+            "note": (
+                "Keep trailing \u2014 energy stayed strong (3-yr: 88% big afternoon swing)."
+                if en_alive
+                else "Lock in profits / tighten stop \u2014 energy faded (3-yr: median afternoon move drops nearly in half)."
+            ),
+        }
+    else:
+        energy = {
+            "status": "PENDING",
+            "label": "ENERGY CHECK @ 11:30",
+            "is_alive": None,
+            "is_pending": True,
+            "tone": "default",
+            "avg_pts": None,
+            "avg_pct": None,
+            "thr_pts": en_thr_pts,
+            "thr_pct": en_thr_pct,
+            "bars_used": 0,
+            "window_label": "10:30-11:30",
+            "ratio_vs_morn": None,
+            "note": (
+                f"Recheck at 11:30 (or re-run anytime after 10:30): "
+                f"keep trailing if avg 1m stays \u2265 {en_thr_pts:.1f} pts ({en_thr_pct:.3f}%); "
+                f"lock in profits if below."
+            ),
+        }
+
+    return {
+        "label": "BIG DAY" if is_big else "SLOW DAY",
+        "is_big": is_big,
+        "tone": "good" if is_big else "warn",
+        "avg_pts": avg_pts,
+        "avg_pct": avg_pct,
+        "thr_pts": thr_pts,
+        "thr_pct": thr_pct,
+        "open_px": o0,
+        "bars_used": len(bars_after_open),
+        "window_label": win_lbl,
+        "energy": energy,
+        "summary": (
+            "Active day likely \u2014 bigger moves expected (~3 days/week). Take valid triggers."
+            if is_big
+            else "Quiet day likely \u2014 smaller moves expected (~2 days/week). Be selective or trade light."
+        ),
+        "proof": (
+            "3-yr data: 74% active, 48% big swing (0.9%+), only 19% dead"
+            if is_big
+            else "3-yr data: 49% dead, only 16% big swing (0.9%+)"
+        ),
+    }
+
+
+def _fetch_nifty_day_size_bias(target_d: date, cutoff_bar_min: int, is_live_today: bool = False,
+                               fetch_cutoff_dt=None, cached_bars=None):
+    """Fetch NIFTY 1m bars strictly up to cutoff (reusing cached live bars) and compute Big vs Slow Day + Energy Check."""
+    try:
+        ikey = FNO_INDEX_NAMES.get("NIFTY")
+        if not ikey:
+            return None
+        bars = list(cached_bars) if cached_bars else []
+        if not bars:
+            if is_live_today:
+                bars = fetch_upstox_intraday_candles(
+                    ikey, "1minute", target_d=target_d, cutoff_dt=fetch_cutoff_dt, allow_public=True,
+                )
+            else:
+                bars = fetch_upstox_candles(
+                    ikey, "1minute", target_d, target_d,
+                    include_intraday=False, cutoff_dt=fetch_cutoff_dt, allow_public=True,
+                )
+        return compute_nifty_day_size_bias(
+            bars, cutoff_bar_min=cutoff_bar_min, target_date_str=target_d.strftime("%Y-%m-%d"),
+        )
+    except Exception as _nb_err:
+        print(f"[NIFTY Big/Slow] [warn] Skipped ({_nb_err})", flush=True)
+        return None
+
+
+def _format_nifty_day_size_text(nifty_bias, cutoff_time: str) -> str:
+    """Single compact plain-text line covering Big/Slow Day + time-aware Energy Check."""
+    if not isinstance(nifty_bias, dict) or not nifty_bias.get("label"):
+        return ""
+    cmp_ch = ">=" if nifty_bias.get("is_big") else "<"
+    base = (
+        f"NIFTY {cutoff_time} DAY SIZE: {nifty_bias['label']} | "
+        f"Avg 1m ({nifty_bias['window_label']}): {nifty_bias['avg_pts']:.1f} pts ({nifty_bias['avg_pct']:.3f}%) "
+        f"{cmp_ch} {nifty_bias['thr_pts']:.1f} pts ({nifty_bias['thr_pct']:.3f}%)"
+    )
+    en = nifty_bias.get("energy")
+    if isinstance(en, dict) and en.get("label"):
+        if en.get("is_pending"):
+            en_txt = f" | ENERGY: {en['label']} (cutoff {en['thr_pts']:.1f} pts / {en['thr_pct']:.3f}%)"
+        else:
+            ec = ">=" if en.get("is_alive") else "<"
+            en_txt = (
+                f" | {en['label']} ({en['window_label']}): "
+                f"{en['avg_pts']:.1f} pts ({en['avg_pct']:.3f}%) {ec} {en['thr_pts']:.1f} pts "
+                f"({en['ratio_vs_morn']:.2f}x morning) - {en['note']}"
+            )
+        return base + en_txt
+    return f"{base} | {nifty_bias['summary']}"
+
+
+def _build_nifty_day_size_html(nifty_bias, cut_lbl: str) -> str:
+    """Render dark-mode-safe inline-styled Big Day vs Slow Day + Live Energy Check card."""
+    if not isinstance(nifty_bias, dict) or not nifty_bias.get("label"):
+        return ""
+    is_big = bool(nifty_bias.get("is_big"))
+    border_col = "#16a34a" if is_big else "#d97706"
+    accent_col = "#22c55e" if is_big else "#f59e0b"
+    tag_col = "#86efac" if is_big else "#fcd34d"
+    badge_bg = "#052e16" if is_big else "#422006"
+    tone = "good" if is_big else "warn"
+    label = html_lib.escape(str(nifty_bias["label"]))
+    win_lbl = html_lib.escape(str(nifty_bias.get("window_label") or f"09:16-{cut_lbl}"))
+    avg_pts = float(nifty_bias.get("avg_pts") or 0.0)
+    avg_pct = float(nifty_bias.get("avg_pct") or 0.0)
+    thr_pts = float(nifty_bias.get("thr_pts") or 0.0)
+    thr_pct = float(nifty_bias.get("thr_pct") or _NIFTY_DAY_SIZE_THRESHOLD_PCT)
+    bars_used = int(nifty_bias.get("bars_used") or 0)
+    summary = html_lib.escape(str(nifty_bias.get("summary") or ""))
+    proof = html_lib.escape(str(nifty_bias.get("proof") or ""))
+    cmp_sym = "&ge;" if is_big else "&lt;"
+
+    chip_list = [
+        _vp_chip("Morning 1m", f"{avg_pts:.1f} pts ({avg_pct:.3f}%)", tone),
+        _vp_chip("Cutoff", f"{thr_pts:.1f} pts ({thr_pct:.3f}%)", "default"),
+        _vp_chip("Check", f"{avg_pts:.1f} {cmp_sym} {thr_pts:.1f} pts", tone),
+        _vp_chip("Bars", f"{bars_used} ({win_lbl})", "default"),
+    ]
+
+    en_html = ""
+    en = nifty_bias.get("energy")
+    if isinstance(en, dict) and en.get("label"):
+        en_lbl = html_lib.escape(str(en["label"]))
+        en_note = html_lib.escape(str(en.get("note") or ""))
+        if en.get("is_pending"):
+            en_bg, en_bd, en_fg = "#1e293b", "#475569", "#cbd5e1"
+            en_metric = ""
+        else:
+            en_alive = bool(en.get("is_alive"))
+            en_bg = "#052e16" if en_alive else "#422006"
+            en_bd = "#16a34a" if en_alive else "#d97706"
+            en_fg = "#86efac" if en_alive else "#fcd34d"
+            en_cmp = "&ge;" if en_alive else "&lt;"
+            en_metric = (
+                f" <b style='color:{en_fg};'>{en['avg_pts']:.1f} pts ({en['avg_pct']:.3f}%)</b> "
+                f"{en_cmp} {en['thr_pts']:.1f} pts "
+                f"<span style='color:#94a3b8;'>({html_lib.escape(str(en['window_label']))}, "
+                f"{en['ratio_vs_morn']:.2f}x morning)</span> &middot; "
+            )
+            chip_list.append(_vp_chip("Energy 1m", f"{en['avg_pts']:.1f} pts ({en['window_label']})", "good" if en_alive else "warn"))
+        en_html = (
+            f"<div style='margin-top:8px;padding-top:8px;border-top:1px solid #1f2937;"
+            f"font-size:12px;color:#e2e8f0;line-height:1.55;'>"
+            f"<span style='display:inline-block;background-color:{en_bg};border:1px solid {en_bd};"
+            f"color:{en_fg};font-size:11px;font-weight:800;padding:2px 8px;border-radius:6px;"
+            f"margin-right:8px;'>{en_lbl}</span>"
+            f"{en_metric}<span>{en_note}</span></div>"
+        )
+
+    chips = "".join(chip_list)
+    return (
+        f"<div style='background-color:#111827;border:1px solid {border_col};"
+        f"border-left:5px solid {accent_col};border-radius:12px;padding:13px 16px;"
+        f"margin:0 0 14px;page-break-inside:avoid;break-inside:avoid;'>"
+        f"<div style='font-size:11px;letter-spacing:0.08em;font-weight:700;color:{tag_col};margin-bottom:5px;'>"
+        f"NIFTY {html_lib.escape(cut_lbl)} &middot; BIG DAY VS SLOW DAY + ENERGY CHECK</div>"
+        f"<div style='margin-bottom:8px;'>"
+        f"<span style='display:inline-block;background-color:{badge_bg};border:1px solid {border_col};"
+        f"color:{tag_col};font-size:16px;font-weight:800;padding:3px 12px;border-radius:8px;"
+        f"margin-right:10px;vertical-align:middle;'>{label}</span>"
+        f"<span style='font-size:13px;color:#f1f5f9;font-weight:600;vertical-align:middle;'>{summary}</span>"
+        f"</div>"
+        f"<div class='chips' style='line-height:1.9;'>{chips}</div>"
+        f"{en_html}"
+        f"<div style='margin-top:5px;font-size:11px;color:#94a3b8;'>"
+        f"Morning rule: avg NIFTY 1m candle ({win_lbl}) {cmp_sym} {thr_pts:.1f} pts ({thr_pct:.3f}%). "
+        f"{proof} &mdash; predicts day <b>size</b> (big vs slow), not straight-line direction.</div>"
+        f"</div>"
+    )
+
+
 def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str, all_rows=None, params=None, nifty_bias=None, chop_removed=None):
     vp = dict(_volpace_param_defaults(), **(params or {}))
     chop_list = [str(s) for s in (chop_removed or []) if str(s).strip()]
@@ -10952,6 +11217,9 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
         f"Fuel>{vp['min_range_fuel_pct']:.1f}% ({vp['lookback_days']}d) | Sort: VolPace% DESC"
     )
     print("RULE: Enter ONLY if price breaks above Morning High (BUY >) before 10:30 IST. No break = NO TRADE.")
+    _nb_line = _format_nifty_day_size_text(nifty_bias, vp["cutoff_time"])
+    if _nb_line:
+        print(_nb_line)
     if chop_list:
         print(f"CHOP (removed from both tables - conflicted between VolPace UP & Short Watchlist Top 15): {', '.join(chop_list)}")
     print(sep)
@@ -11180,7 +11448,7 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
           <pre style="margin:0;white-space:pre-wrap;font-size:12px;color:#e2e8f0;">{html_lib.escape(backtest_summary['text'])}</pre>
         </div>"""
 
-    nifty_html = ""
+    nifty_html = _build_nifty_day_size_html(nifty_bias, cut_lbl)
     vp_chop_list = [str(s) for s in (room_susvol_chop or []) if str(s).strip()]
     vp_chop_html = _vp_chop_banner_html(
         vp_chop_list,
@@ -11335,6 +11603,9 @@ def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: st
         f"Rules: |Gap| <= {vp['max_abs_gap_pct']:.2f}%, Close@{vp['c35_time']} > Open & Close@{vp['cutoff_time']} > Open, RangeFuelLeft% > {vp['min_range_fuel_pct']:.1f}% ({vp['lookback_days']}d) | Sort: VolPace% DESC",
         "Trigger Rule: Enter ONLY if price breaks above Morning High (BUY >) before 10:30 IST. No break = NO TRADE.",
     ]
+    _nb_email_line = _format_nifty_day_size_text(nifty_bias, vp["cutoff_time"])
+    if _nb_email_line:
+        lines.append(_nb_email_line)
     vp_chop_list = [str(s) for s in (room_susvol_chop or []) if str(s).strip()]
     if vp_chop_list:
         lines.append(f"CHOP (removed from both tables - conflicted between VolPace UP & Short Watchlist Top 15): {', '.join(vp_chop_list)}")
@@ -11448,6 +11719,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 cache_dir=cache_dir, save_to_disk=(args.max_stocks == 0),
             )
 
+    cached_nifty_1m = None
     # Wait until target run time (default 09:38:06 IST) when invoked early during a live weekday session
     if should_wait_live:
         holiday_zero_checks = 0
@@ -11495,6 +11767,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 flush=True,
             )
             return [], []
+        cached_nifty_1m = nifty_chk
         snap_label = f"{target_date_str} {vp['cutoff_time']} IST (live {datetime.now(IST):%H:%M:%S})"
 
     if isinstance(baseline, dict) and isinstance(baseline.get("universe"), dict):
@@ -11557,7 +11830,13 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 continue
 
     ranked, all_rows = rank_volpace_range_fuel_candidates(all_rows)
-    nifty_bias = None
+    nifty_bias = _fetch_nifty_day_size_bias(
+        target_d,
+        cutoff_bar_min=eval_cutoff_bar_min,
+        is_live_today=is_live_today,
+        fetch_cutoff_dt=fetch_cutoff_dt,
+        cached_bars=cached_nifty_1m,
+    )
 
     # Additive RoomLeft x log(1+VolPace) table (isolated so existing logic can never be affected)
     room_susvol_ranked = None
