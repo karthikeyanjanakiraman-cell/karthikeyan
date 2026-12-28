@@ -10400,7 +10400,7 @@ def _vp_chip(label: str, value: str, tone: str = "default") -> str:
     return (
         f"<span class='chip {html_lib.escape(tone)}' style='{box_style}'>"
         f"<b style='color:{lbl_col};font-weight:700;'>{label}</b>"
-        f"<span style='color:{val_col};'>{value}</span></span>"
+        f"<span style='color:{val_col};'>{value}</span></span> "
     )
 
 
@@ -10525,6 +10525,8 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
           {_vp_chip("SusVol: ", f"{top1['sustained_vol_pct']:.1f}%", "default")}
           {_vp_chip("Score: ", f"{top1['score']:.2f}", "default")}
           {_vp_chip("Chg: ", f"{top1['chg_pct']:+.2f}%", "bear" if float(top1.get('chg_pct') or 0.0) < 0.0 else "good")}
+          {_vp_chip("Size: ", html_lib.escape(str(top1.get("stock_size") or "-")) + (" (bounce risk)" if top1.get("stock_size") == "BIG" else ""), "warn" if top1.get("stock_size") == "BIG" else "default")}
+          {_vp_chip("Energy: ", html_lib.escape(str(top1.get("stock_energy") or "-")), "warn" if top1.get("stock_energy") == "ALIVE" else "default")}
           {_vp_chip("Status: ", "Watchlist only &mdash; NOT auto trade", "warn")}
           {t1_post_chip}
         </div>
@@ -10553,6 +10555,10 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
                 _vp_td(f"{r['open_px']:.2f}", "right", "#e2e8f0")
                 + _vp_td(f"{r['score']:.2f}", "right", "#cbd5e1")
             )
+        s_lbl = str(r.get("stock_size") or "-")
+        e_lbl = str(r.get("stock_energy") or "-")
+        s_col = "#fbbf24" if s_lbl == "BIG" else "#cbd5e1"
+        e_col = "#fbbf24" if e_lbl == "ALIVE" else "#94a3b8"
         rows_html.append(
             f"<tr style='background-color:{row_bg};'>"
             + _vp_td(f"#{r['rank']}", "left", "#f8fafc", bold=True)
@@ -10566,6 +10572,8 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
             + _vp_td(f"{r['rng_pct']:.2f}%", "right", "#e2e8f0")
             + _vp_td(f"{r['sustained_vol_pct']:.1f}%", "right", "#e2e8f0")
             + _vp_td(f"{r['chg_pct']:+.2f}%", "right", chg_col)
+            + _vp_td(html_lib.escape(s_lbl), "left", s_col, bold=(s_lbl == "BIG"))
+            + _vp_td(html_lib.escape(e_lbl), "left", e_col, bold=(e_lbl == "ALIVE"))
             + _vp_td(f"{r['entry_px']:.2f}", "right", "#f8fafc", bold=True)
             + extra_td
             + "</tr>"
@@ -10588,14 +10596,14 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
               {_vp_th("#", "left")}{_vp_th("Symbol", "left")}{_vp_th("Sector", "left")}
               {_vp_th("Rm&times;logVP", "right")}{_vp_th("VolPace%", "right")}{_vp_th(f"Lo@{cut_lbl}", "right")}
               {_vp_th("RoomLeft%", "right")}{_vp_th(f"Max{lb}%", "right")}{_vp_th("Rng%", "right")}
-              {_vp_th("SusVol%", "right")}{_vp_th("Chg%", "right")}{_vp_th(f"Entry@{cut_lbl}", "right")}{extra_th}
+              {_vp_th("SusVol%", "right")}{_vp_th("Chg%", "right")}{_vp_th("Size", "left")}{_vp_th("Energy", "left")}{_vp_th(f"Entry@{cut_lbl}", "right")}{extra_th}
             </tr>
           </thead>
           <tbody>{"".join(rows_html)}</tbody>
         </table>
       </div>
       <div style="margin-top:10px;font-size:12px;color:#94a3b8;line-height:1.45;">
-        {f"<b style='color:#cbd5e1;'>Showing Top {len(shown)} of {len(all_short)} in email body &mdash; open attached HTML for full list.</b><br/>" if top_n is not None and len(all_short) > len(shown) else ""}Note: Ranked by Rm&times;logVP = RoomLeft &times; ln(1 + VolPace%) DESC on red stocks (Chg@{cut_lbl} &lt; 0) with VolPace conflicts removed as CHOP. Watchlist only &mdash; NOT an automatic daily trade; use only on big market selloff days.
+        {f"<b style='color:#cbd5e1;'>Showing Top {len(shown)} of {len(all_short)} in email body &mdash; open attached HTML for full list.</b><br/>" if top_n is not None and len(all_short) > len(shown) else ""}Note: Ranked by Rm&times;logVP = RoomLeft &times; ln(1 + VolPace%) DESC on red stocks (Chg@{cut_lbl} &lt; 0) with VolPace conflicts removed as CHOP. Size: avg morning 1m &ge; 5.5% of ADR{lb} = <b style='color:#fbbf24;'>BIG</b> (high swing &amp; bounce risk on shorts, not a green light). Energy: last 1h 1m &ge; 4.5% of ADR{lb} = ALIVE / else DEAD (or @11:30 before 10:35). Watchlist only &mdash; NOT an automatic daily trade.
       </div>
     </div>"""
 
@@ -10655,6 +10663,7 @@ def format_room_susvol_text_section(room_susvol_ranked, total_scanned: int, para
             f"  #{r['rank']:<2} {r['symbol']:<12} {r['sector'][:10]:<10} | Rm*logVP {rm_log_vp:6.2f} | VP {vp_pct:5.1f}% | "
             f"Lo@{vp['cutoff_time']} {trig_px:9.2f} | Room {r['room_left_pct']:+6.2f}% | Max{lb} {r['max20_pct']:5.2f}% | "
             f"Rng {r['rng_pct']:5.2f}% | SusVol {r['sustained_vol_pct']:5.1f}% | Chg {r['chg_pct']:+6.2f}% | "
+            f"Size {str(r.get('stock_size') or '-'):<4} | En {str(r.get('stock_energy') or '-'):<6} | "
             f"Ent {r['entry_px']:9.2f}{post_part}"
         )
     return "\n".join(lines)
@@ -10714,7 +10723,7 @@ def print_room_susvol_report(room_susvol_ranked, total_scanned: int, snap_label:
         print(
             f"  {'#':<3} {'SYMBOL':<12} {'SECTOR':<11} {'RMLOGVP':>7} {'VP%':>6} {lo_col:>9} "
             f"{'ROOM%':>7} {'MAX' + str(lb) + '%':>7} {'RNG%':>6} {'SUSV':>6} {'CHG%':>7} "
-            f"{'ENTRY':>9} {'LTP':>9} {'POST':>7}"
+            f"{'SIZE':<4} {'ENERGY':<6} {'ENTRY':>9} {'LTP':>9} {'POST':>7}"
         )
         for r in shown:
             mark = "*" if r.get("is_top1") else " "
@@ -10731,13 +10740,14 @@ def print_room_susvol_report(room_susvol_ranked, total_scanned: int, snap_label:
                 f"{rm_log_vp:7.2f} {vp_pct:5.1f}% {trig_px:9.2f} "
                 f"{r['room_left_pct']:+6.2f}% {r['max20_pct']:6.2f}% {r['rng_pct']:5.2f}% "
                 f"{r['sustained_vol_pct']:5.1f}% {r['chg_pct']:+6.2f}% "
+                f"{str(r.get('stock_size') or '-'):<4} {str(r.get('stock_energy') or '-'):<6} "
                 f"{r['entry_px']:9.2f} {r['ltp']:9.2f} {r['post_ret_pct']:+6.2f}%"
             )
     else:
         print(
             f"  {'#':<3} {'SYMBOL':<12} {'SECTOR':<11} {'RMLOGVP':>7} {'VP%':>6} {lo_col:>9} "
             f"{'ROOM%':>7} {'MAX' + str(lb) + '%':>7} {'RNG%':>6} {'SUSV':>6} {'CHG%':>7} "
-            f"{'ENTRY':>9} {'OPEN':>9} {'SCORE':>6}"
+            f"{'SIZE':<4} {'ENERGY':<6} {'ENTRY':>9} {'OPEN':>9} {'SCORE':>6}"
         )
         for r in shown:
             mark = "*" if r.get("is_top1") else " "
@@ -10754,6 +10764,7 @@ def print_room_susvol_report(room_susvol_ranked, total_scanned: int, snap_label:
                 f"{rm_log_vp:7.2f} {vp_pct:5.1f}% {trig_px:9.2f} "
                 f"{r['room_left_pct']:+6.2f}% {r['max20_pct']:6.2f}% {r['rng_pct']:5.2f}% "
                 f"{r['sustained_vol_pct']:5.1f}% {r['chg_pct']:+6.2f}% "
+                f"{str(r.get('stock_size') or '-'):<4} {str(r.get('stock_energy') or '-'):<6} "
                 f"{r['entry_px']:9.2f} {r['open_px']:9.2f} {r['score']:6.2f}"
             )
     print(sep + "\n")
@@ -10943,10 +10954,66 @@ _NIFTY_DAY_SIZE_THRESHOLD_PCT = 0.055
 _NIFTY_ENERGY_THRESHOLD_PCT = 0.045
 _NIFTY_ENERGY_START_MIN = 630  # 10:30 IST
 _NIFTY_ENERGY_WINDOW_BARS = 60
+_STOCK_DAY_SIZE_ADR_RATIO = 0.055   # avg 1m / ADR20 >= 5.5% -> BIG (3-yr 8,589 stock-days: 50% vs 25% beat ADR20)
+_STOCK_ENERGY_ADR_RATIO = 0.045     # last 1h avg 1m / ADR20 >= 4.5% -> ALIVE / else DEAD
 
 
 def _fmt_min_hhmm(m: int) -> str:
     return f"{int(m) // 60:02d}:{int(m) % 60:02d}"
+
+
+def compute_stock_size_energy(bars, target_date_str: str, adr20_pct: float, cutoff_bar_min: int = 577):
+    """
+    Strictly causal per-stock Size (BIG/SLOW) & Energy (ALIVE/DEAD/@11:30) scaled to stock's own ADR20.
+    Zero extra API calls — uses existing 1m bars and ADR20 already fetched for the scan.
+    """
+    adr = float(adr20_pct or 0.0)
+    if not bars or adr <= 0.0:
+        return {"stock_size": "-", "stock_energy": "-", "stock_size_ratio": 0.0, "stock_energy_ratio": None}
+    cut_m = int(cutoff_bar_min)
+    sess_bars = []
+    for b in bars:
+        try:
+            sess = str(b.get("sess") or "")
+            if target_date_str and sess and sess != target_date_str:
+                continue
+            bm = int(b["min"])
+            if SESSION_OPEN_MIN <= bm <= cut_m:
+                sess_bars.append(b)
+        except Exception:
+            continue
+    if len(sess_bars) < 3:
+        return {"stock_size": "-", "stock_energy": "-", "stock_size_ratio": 0.0, "stock_energy_ratio": None}
+    sess_bars.sort(key=lambda x: int(x["min"]))
+    o0 = float(sess_bars[0].get("o") or 0.0)
+    if o0 <= 0.0:
+        return {"stock_size": "-", "stock_energy": "-", "stock_size_ratio": 0.0, "stock_energy_ratio": None}
+
+    morn_end_m = min(cut_m, SESSION_OPEN_MIN + 22)
+    pre = [b for b in sess_bars if SESSION_OPEN_MIN <= int(b["min"]) <= morn_end_m]
+    if len(pre) < 2:
+        pre = sess_bars[: min(len(sess_bars), 23)]
+    after_open = pre[1:] if len(pre) > 1 else pre
+    morn_avg_pct = (sum(max(0.0, float(b["h"]) - float(b["l"])) for b in after_open) / len(after_open)) / o0 * 100.0
+    size_ratio = morn_avg_pct / adr
+    size_lbl = "BIG" if size_ratio >= _STOCK_DAY_SIZE_ADR_RATIO else "SLOW"
+
+    en_bars = [b for b in sess_bars if int(b["min"]) >= _NIFTY_ENERGY_START_MIN]
+    if len(en_bars) >= 5:
+        en_slice = en_bars[-_NIFTY_ENERGY_WINDOW_BARS:]
+        en_avg_pct = (sum(max(0.0, float(b["h"]) - float(b["l"])) for b in en_slice) / len(en_slice)) / o0 * 100.0
+        en_ratio = en_avg_pct / adr
+        en_lbl = "ALIVE" if en_ratio >= _STOCK_ENERGY_ADR_RATIO else "DEAD"
+    else:
+        en_ratio = None
+        en_lbl = "@11:30"
+
+    return {
+        "stock_size": size_lbl,
+        "stock_energy": en_lbl,
+        "stock_size_ratio": round(size_ratio, 4),
+        "stock_energy_ratio": (round(en_ratio, 4) if en_ratio is not None else None),
+    }
 
 
 def compute_nifty_day_size_bias(bars, cutoff_bar_min: int = 577, target_date_str: str = ""):
@@ -11146,10 +11213,10 @@ def _build_nifty_day_size_html(nifty_bias, cut_lbl: str) -> str:
     cmp_sym = "&ge;" if is_big else "&lt;"
 
     chip_list = [
-        _vp_chip("Morning 1m", f"{avg_pts:.1f} pts ({avg_pct:.3f}%)", tone),
-        _vp_chip("Cutoff", f"{thr_pts:.1f} pts ({thr_pct:.3f}%)", "default"),
-        _vp_chip("Check", f"{avg_pts:.1f} {cmp_sym} {thr_pts:.1f} pts", tone),
-        _vp_chip("Bars", f"{bars_used} ({win_lbl})", "default"),
+        _vp_chip("Morning 1m: ", f"{avg_pts:.1f} pts ({avg_pct:.3f}%)", tone),
+        _vp_chip("Cutoff: ", f"{thr_pts:.1f} pts ({thr_pct:.3f}%)", "default"),
+        _vp_chip("Check: ", f"{avg_pts:.1f} {cmp_sym} {thr_pts:.1f} pts", tone),
+        _vp_chip("Bars: ", f"{bars_used} ({win_lbl})", "default"),
     ]
 
     en_html = ""
@@ -11172,13 +11239,13 @@ def _build_nifty_day_size_html(nifty_bias, cut_lbl: str) -> str:
                 f"<span style='color:#94a3b8;'>({html_lib.escape(str(en['window_label']))}, "
                 f"{en['ratio_vs_morn']:.2f}x morning)</span> &middot; "
             )
-            chip_list.append(_vp_chip("Energy 1m", f"{en['avg_pts']:.1f} pts ({en['window_label']})", "good" if en_alive else "warn"))
+            chip_list.append(_vp_chip("Energy 1m: ", f"{en['avg_pts']:.1f} pts ({en['window_label']})", "good" if en_alive else "warn"))
         en_html = (
             f"<div style='margin-top:8px;padding-top:8px;border-top:1px solid #1f2937;"
             f"font-size:12px;color:#e2e8f0;line-height:1.55;'>"
             f"<span style='display:inline-block;background-color:{en_bg};border:1px solid {en_bd};"
             f"color:{en_fg};font-size:11px;font-weight:800;padding:2px 8px;border-radius:6px;"
-            f"margin-right:8px;'>{en_lbl}</span>"
+            f"margin-right:8px;'>{en_lbl}</span> "
             f"{en_metric}<span>{en_note}</span></div>"
         )
 
@@ -11192,7 +11259,7 @@ def _build_nifty_day_size_html(nifty_bias, cut_lbl: str) -> str:
         f"<div style='margin-bottom:8px;'>"
         f"<span style='display:inline-block;background-color:{badge_bg};border:1px solid {border_col};"
         f"color:{tag_col};font-size:16px;font-weight:800;padding:3px 12px;border-radius:8px;"
-        f"margin-right:10px;vertical-align:middle;'>{label}</span>"
+        f"margin-right:10px;vertical-align:middle;'>{label}</span> "
         f"<span style='font-size:13px;color:#f1f5f9;font-weight:600;vertical-align:middle;'>{summary}</span>"
         f"</div>"
         f"<div class='chips' style='line-height:1.9;'>{chips}</div>"
@@ -11265,7 +11332,7 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
     if has_post:
         print(
             f"  {'#':<3} {'SYMBOL':<12} {'SECTOR':<11} {'VOLPACE':>7} {'FUEL%':>6} {'BUY >':>9} "
-            f"{'GAP%':>7} {'MV@35':>7} {'MV@CUT':>7} {'ENTRY':>9} {'LTP':>9} {'POST':>7} {'TRIG':>8}"
+            f"{'GAP%':>7} {'MV@35':>7} {'MV@CUT':>7} {'SIZE':<4} {'ENERGY':<6} {'ENTRY':>9} {'LTP':>9} {'POST':>7} {'TRIG':>8}"
         )
         for r in ranked[:15]:
             mark = "*" if r.get("is_top1") else " "
@@ -11276,12 +11343,13 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
                 f"  {rk_lbl:<3} {r['symbol']:<12} {r['sector'][:11]:<11} "
                 f"{r['vol_pace_pct']:6.1f}% {r['range_fuel_pct']:5.1f}% {trig_px:9.2f} "
                 f"{r['gap_pct']:+6.2f}% {r['mv35_pct']:+6.2f}% {r['mv38_pct']:+6.2f}% "
+                f"{str(r.get('stock_size') or '-'):<4} {str(r.get('stock_energy') or '-'):<6} "
                 f"{r['entry_px']:9.2f} {r['ltp']:9.2f} {r['post_ret_pct']:+6.2f}% {trig_lbl:>8}"
             )
     else:
         print(
             f"  {'#':<3} {'SYMBOL':<12} {'SECTOR':<11} {'VOLPACE':>7} {'FUEL%':>6} {'BUY >':>9} "
-            f"{'GAP%':>7} {'MV@35':>7} {'MV@CUT':>7} {'ENTRY':>9} {'OPEN':>9} {'ADR%':>6}"
+            f"{'GAP%':>7} {'MV@35':>7} {'MV@CUT':>7} {'SIZE':<4} {'ENERGY':<6} {'ENTRY':>9} {'OPEN':>9} {'ADR%':>6}"
         )
         for r in ranked[:15]:
             mark = "*" if r.get("is_top1") else " "
@@ -11291,6 +11359,7 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
                 f"  {rk_lbl:<3} {r['symbol']:<12} {r['sector'][:11]:<11} "
                 f"{r['vol_pace_pct']:6.1f}% {r['range_fuel_pct']:5.1f}% {trig_px:9.2f} "
                 f"{r['gap_pct']:+6.2f}% {r['mv35_pct']:+6.2f}% {r['mv38_pct']:+6.2f}% "
+                f"{str(r.get('stock_size') or '-'):<4} {str(r.get('stock_energy') or '-'):<6} "
                 f"{r['entry_px']:9.2f} {r['open_px']:9.2f} {r['adr20_pct']:5.2f}%"
             )
     print(sep + "\n")
@@ -11367,6 +11436,8 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
             {_vp_chip(f"Mv @{c35_lbl}: ", f"{top1['mv35_pct']:+.2f}%", "default")}
             {_vp_chip(f"Mv @{cut_lbl}: ", f"{top1['mv38_pct']:+.2f}%", "default")}
             {_vp_chip(f"ADR{lb}: ", f"{top1['adr20_pct']:.2f}%", "default")}
+            {_vp_chip("Size: ", html_lib.escape(str(top1.get("stock_size") or "-")), "good" if top1.get("stock_size") == "BIG" else "warn")}
+            {_vp_chip("Energy: ", html_lib.escape(str(top1.get("stock_energy") or "-")), "good" if top1.get("stock_energy") == "ALIVE" else ("warn" if top1.get("stock_energy") == "DEAD" else "default"))}
             {post_chip}
           </div>
         </div>"""
@@ -11400,6 +11471,10 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
                 _vp_td(f"{r['open_px']:.2f}", "right", "#e2e8f0")
                 + _vp_td(f"{r['adr20_pct']:.2f}%", "right", "#cbd5e1")
             )
+        s_lbl = str(r.get("stock_size") or "-")
+        e_lbl = str(r.get("stock_energy") or "-")
+        s_col = "#4ade80" if s_lbl == "BIG" else ("#fbbf24" if s_lbl == "SLOW" else "#94a3b8")
+        e_col = "#4ade80" if e_lbl == "ALIVE" else ("#fbbf24" if e_lbl == "DEAD" else "#94a3b8")
         rows_html.append(
             f"<tr style='background-color:{row_bg};'>"
             + _vp_td(f"#{r['rank']}", "left", "#f8fafc", bold=True)
@@ -11411,6 +11486,8 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
             + _vp_td(f"{r['gap_pct']:+.2f}%", "right", gap_col)
             + _vp_td(f"{r['mv35_pct']:+.2f}%", "right", "#4ade80")
             + _vp_td(f"{r['mv38_pct']:+.2f}%", "right", "#4ade80")
+            + _vp_td(html_lib.escape(s_lbl), "left", s_col, bold=(s_lbl == "BIG"))
+            + _vp_td(html_lib.escape(e_lbl), "left", e_col, bold=(e_lbl == "ALIVE"))
             + _vp_td(f"{r['entry_px']:.2f}", "right", "#f8fafc", bold=True)
             + post_td
             + "</tr>"
@@ -11430,7 +11507,7 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
                 {_vp_th("#", "left")}{_vp_th("Symbol", "left")}{_vp_th("Sector", "left")}
                 {_vp_th("VolPace%", "right")}{_vp_th("Fuel Left", "right")}{_vp_th("Buy &gt; (10:30)", "right")}
                 {_vp_th("Gap%", "right")}{_vp_th(f"Mv@{c35_lbl}", "right")}{_vp_th(f"Mv@{cut_lbl}", "right")}
-                {_vp_th(f"Entry@{cut_lbl}", "right")}{extra_cols}
+                {_vp_th("Size", "left")}{_vp_th("Energy", "left")}{_vp_th(f"Entry@{cut_lbl}", "right")}{extra_cols}
               </tr>
             </thead>
             <tbody>{"".join(rows_html)}</tbody>
@@ -11514,7 +11591,7 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
     {buy_trunc_note}
     {bt_html}
     <div class="rules" style="margin-top:10px;font-size:12px;color:#94a3b8;line-height:1.45;">
-      Rules: Strictly causal 09:15-{cut_lbl} window (bars &lt; {cut_lbl}). Gate 1: |Gap%| &le; {vp['max_abs_gap_pct']:.2f}%, Close@{c35_lbl} &gt; Open &amp; Close@{cut_lbl} &gt; Open. Gate 2: RangeFuelLeft% &gt; {vp['min_range_fuel_pct']:.1f}% vs {lb}-day ADR. Ranked by simple VolPace%. <b style="color:#cbd5e1;">Trigger:</b> enter ONLY on break above Morning High (09:15&ndash;{cut_lbl} High) before 10:30 IST; if not broken, NO TRADE.
+      Rules: Strictly causal 09:15-{cut_lbl} window (bars &lt; {cut_lbl}). Gate 1: |Gap%| &le; {vp['max_abs_gap_pct']:.2f}%, Close@{c35_lbl} &gt; Open &amp; Close@{cut_lbl} &gt; Open. Gate 2: RangeFuelLeft% &gt; {vp['min_range_fuel_pct']:.1f}% vs {lb}-day ADR. Ranked by simple VolPace%. Size: avg morning 1m &ge; 5.5% of ADR{lb} = <b style="color:#4ade80;">BIG</b> (else SLOW); Energy: last 1h 1m &ge; 4.5% of ADR{lb} = <b style="color:#4ade80;">ALIVE</b> (else DEAD, or @11:30 before 10:35). <b style="color:#cbd5e1;">Trigger:</b> enter ONLY on break above Morning High (09:15&ndash;{cut_lbl} High) before 10:30 IST; if not broken, NO TRADE.
     </div>
     {room_susvol_html}
   </div>
@@ -11623,7 +11700,8 @@ def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: st
             r_trig = float(r.get("buy_trigger_px") if r.get("buy_trigger_px") is not None else r.get("hi38_px") or r["entry_px"])
             lines.append(
                 f"  #{r['rank']:<2} {r['symbol']:<12} {r['sector'][:10]:<10} | VP {r['vol_pace_pct']:5.1f}% | Fuel {r['range_fuel_pct']:5.1f}% | "
-                f"BUY > {r_trig:9.2f} | Gap {r['gap_pct']:+6.2f}% | Mv35 {r['mv35_pct']:+6.2f}% | MvCut {r['mv38_pct']:+6.2f}% | Ent {r['entry_px']:9.2f}"
+                f"BUY > {r_trig:9.2f} | Gap {r['gap_pct']:+6.2f}% | Mv35 {r['mv35_pct']:+6.2f}% | MvCut {r['mv38_pct']:+6.2f}% | "
+                f"Size {str(r.get('stock_size') or '-'):<4} | En {str(r.get('stock_energy') or '-'):<6} | Ent {r['entry_px']:9.2f}"
             )
         if len(ranked) > 10:
             lines.append(f"  ... showing Top 10 of {len(ranked)} in email body — open attached HTML for full list.")
@@ -11812,7 +11890,9 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 if not res:
                     continue
                 sym, b1m, pstats, tmeta = res
-                rs_inputs[sym] = (b1m, tmeta, float((pstats or {}).get("v20") or 0.0))
+                adr20_v = float((pstats or {}).get("adr20_pct") or 0.0)
+                se = compute_stock_size_energy(b1m, target_date_str, adr20_v, cutoff_bar_min=eval_cutoff_bar_min)
+                rs_inputs[sym] = (b1m, tmeta, float((pstats or {}).get("v20") or 0.0), se)
                 ev = evaluate_volpace_range_fuel_stock(
                     sym,
                     b1m,
@@ -11825,6 +11905,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                     min_range_fuel_pct=vp["min_range_fuel_pct"],
                 )
                 if ev:
+                    ev.update(se)
                     all_rows.append(ev)
             except Exception:
                 continue
@@ -11858,7 +11939,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                     except Exception:
                         continue
         rs_rows = []
-        for sym, (b1m, tmeta, v20_val) in rs_inputs.items():
+        for sym, (b1m, tmeta, v20_val, se_val) in rs_inputs.items():
             m20 = max20_map.get(sym, 0.0)
             if m20 <= 0.0:
                 continue
@@ -11872,6 +11953,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 v20=v20_val,
             )
             if r_ev:
+                r_ev.update(se_val)
                 rs_rows.append(r_ev)
         rs_ranked_all = rank_room_susvol_candidates(rs_rows)
         vp_conflict_syms = [r["symbol"] for r in (ranked or [])]
