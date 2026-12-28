@@ -10432,6 +10432,183 @@ def _vp_td(content: str, align: str = "right", color: str = "#f1f5f9", bold: boo
     )
 
 
+_VP_REGIME_BAR_PCT_MIN = 0.0659
+_VP_REGIME_YDAY_RATIO_MAX = 0.9509
+
+
+def compute_nifty_0938_regime(
+    nifty_1m_bars,
+    nifty_daily_bars,
+    target_sess: str,
+    cutoff_bar_min: int = VOLPACE_C38_MAX_BAR_MIN,
+    lookback_days: int = 20,
+):
+    """
+    Strictly causal NIFTY regime classifier at 09:38 AM (2-step rule from 2024-2026 study):
+      1) avg 1m candle range % for bars 09:16..cutoff (skips noisy 09:15 candle) >= 0.066%
+      2) yesterday full-day range % / prior 20-day ADR % < 0.95x
+    Returns TREND (1 & 2), VOLATILE (1 only), or QUIET (not 1), or None if data unavailable.
+    """
+    if not nifty_1m_bars or not nifty_daily_bars or not target_sess:
+        return None
+    day_bars = sorted(
+        [
+            b for b in nifty_1m_bars
+            if str(b.get("sess") or "") == str(target_sess)
+            and SESSION_OPEN_MIN <= int(b.get("min") or -1) <= int(cutoff_bar_min)
+        ],
+        key=lambda b: int(b["min"]),
+    )
+    if len(day_bars) < 2:
+        return None
+    o0 = float(day_bars[0].get("o") or 0.0)
+    if o0 <= 0.0:
+        return None
+    post_open = [b for b in day_bars if int(b["min"]) > SESSION_OPEN_MIN]
+    sample_bars = post_open if post_open else day_bars
+    bar_pts_list = [max(0.0, float(b["h"]) - float(b["l"])) for b in sample_bars]
+    if not bar_pts_list:
+        return None
+    avg_bar_pts = sum(bar_pts_list) / float(len(bar_pts_list))
+    avg_bar_pct = (avg_bar_pts / o0) * 100.0
+
+    prior = sorted(
+        [
+            b for b in nifty_daily_bars
+            if str(b.get("sess") or "") < str(target_sess)
+            and float(b.get("o") or 0.0) > 0.0
+            and float(b.get("h") or 0.0) >= float(b.get("l") or 0.0)
+        ],
+        key=lambda b: str(b["sess"]),
+    )
+    eff_lb = max(5, int(lookback_days or 20))
+    win = prior[-eff_lb:]
+    if len(win) < 5:
+        return None
+    rng_pcts = [((float(b["h"]) - float(b["l"])) / float(b["o"])) * 100.0 for b in win]
+    yday_rng_pct = rng_pcts[-1]
+    adr_pct = sum(rng_pcts) / float(len(rng_pcts))
+    if adr_pct <= 0.0:
+        return None
+    yday_ratio = yday_rng_pct / adr_pct
+
+    fast_morning = avg_bar_pct >= _VP_REGIME_BAR_PCT_MIN
+    calm_yday = yday_ratio < _VP_REGIME_YDAY_RATIO_MAX
+    if not fast_morning:
+        regime = "QUIET"
+        note = "Slow morning — chop likely"
+        tone = "default"
+    elif calm_yday:
+        regime = "TREND"
+        note = "Fast morning + calm yesterday"
+        tone = "good"
+    else:
+        regime = "VOLATILE"
+        note = "Fast morning + wild yesterday (more whipsaw)"
+        tone = "warn"
+
+    first_min = int(sample_bars[0]["min"])
+    last_min = int(sample_bars[-1]["min"])
+    return {
+        "regime": regime,
+        "note": note,
+        "tone": tone,
+        "fast_morning": fast_morning,
+        "calm_yday": calm_yday,
+        "open_px": o0,
+        "avg_bar_pts": avg_bar_pts,
+        "avg_bar_pct": avg_bar_pct,
+        "bar_threshold_pct": _VP_REGIME_BAR_PCT_MIN,
+        "bar_count": len(sample_bars),
+        "bar_window": f"{first_min // 60:02d}:{first_min % 60:02d}-{last_min // 60:02d}:{last_min % 60:02d}",
+        "yday_sess": str(win[-1].get("sess") or ""),
+        "yday_rng_pct": yday_rng_pct,
+        "adr_pct": adr_pct,
+        "adr_days": len(win),
+        "yday_ratio": yday_ratio,
+        "yday_ratio_max": _VP_REGIME_YDAY_RATIO_MAX,
+    }
+
+
+def _fetch_nifty_0938_regime(
+    target_d: date,
+    cutoff_bar_min: int = VOLPACE_C38_MAX_BAR_MIN,
+    lookback_days: int = 20,
+    cached_nifty_1m=None,
+    cutoff_dt=None,
+):
+    try:
+        ikey = FNO_INDEX_NAMES["NIFTY"]
+        target_sess = target_d.strftime("%Y-%m-%d")
+        eff_lb = max(5, int(lookback_days or 20))
+        from_daily = target_d - timedelta(days=max(60, eff_lb * 3))
+        to_daily = target_d - timedelta(days=1)
+        ndaily = fetch_upstox_candles(
+            ikey, "day", from_daily, to_daily, include_intraday=False, allow_public=True,
+        )
+        n1m = cached_nifty_1m
+        if not n1m:
+            today_d = datetime.now(IST).date()
+            if target_d >= today_d:
+                n1m = fetch_upstox_intraday_candles(
+                    ikey, "1minute", target_d=target_d, cutoff_dt=cutoff_dt, allow_public=True,
+                )
+            else:
+                n1m = fetch_upstox_candles(
+                    ikey, "1minute", target_d, target_d, include_intraday=False,
+                    cutoff_dt=cutoff_dt, allow_public=True,
+                )
+        return compute_nifty_0938_regime(
+            n1m, ndaily, target_sess, cutoff_bar_min=cutoff_bar_min, lookback_days=eff_lb,
+        )
+    except Exception as _nr_err:
+        print(f"[NIFTY Regime] [warn] Skipped ({_nr_err})", flush=True)
+        return None
+
+
+def _format_nifty_regime_line(nifty_bias) -> str:
+    if not isinstance(nifty_bias, dict) or not nifty_bias.get("regime"):
+        return ""
+    nb = nifty_bias
+    return (
+        f"NIFTY REGIME: {nb['regime']} — {nb['note']} | "
+        f"{nb['bar_window']} avg 1m bar: {nb['avg_bar_pts']:.1f} pts ({nb['avg_bar_pct']:.3f}% vs {nb['bar_threshold_pct']:.3f}%) | "
+        f"Yday/{nb['adr_days']}d ADR: {nb['yday_ratio']:.2f}x ({nb['yday_rng_pct']:.2f}% / {nb['adr_pct']:.2f}% vs <{nb['yday_ratio_max']:.2f}x)"
+    )
+
+
+def _format_nifty_regime_html(nifty_bias) -> str:
+    if not isinstance(nifty_bias, dict) or not nifty_bias.get("regime"):
+        return ""
+    nb = nifty_bias
+    palette = {
+        "TREND": ("#052e16", "#16a34a", "#22c55e", "#4ade80", "#f0fdf4"),
+        "VOLATILE": ("#422006", "#d97706", "#f59e0b", "#fcd34d", "#fefce8"),
+        "QUIET": ("#1e293b", "#64748b", "#94a3b8", "#cbd5e1", "#f8fafc"),
+    }
+    bg, border, accent, tag_col, title_col = palette.get(nb["regime"], palette["QUIET"])
+    b_tone = "good" if nb["fast_morning"] else "default"
+    y_tone = "good" if nb["calm_yday"] else "warn"
+    b_mark = "&#10003;" if nb["fast_morning"] else "&#10005;"
+    y_mark = "&#10003;" if nb["calm_yday"] else "&#10005;"
+    b_lbl = f"Avg 1m ({nb['bar_window']}): "
+    b_val = f"{nb['avg_bar_pts']:.1f} pts ({nb['avg_bar_pct']:.3f}% vs &ge;{nb['bar_threshold_pct']:.3f}%) {b_mark}"
+    y_lbl = f"Yday / ADR{nb['adr_days']}: "
+    y_val = f"{nb['yday_ratio']:.2f}x ({nb['yday_rng_pct']:.2f}% / {nb['adr_pct']:.2f}% vs &lt;{nb['yday_ratio_max']:.2f}x) {y_mark}"
+    return (
+        f"<div style='background-color:{bg};border:1px solid {border};border-left:5px solid {accent};"
+        f"border-radius:10px;padding:12px 16px;margin-bottom:14px;page-break-inside:avoid;break-inside:avoid;'>"
+        f"<div style='font-size:11px;letter-spacing:0.08em;font-weight:700;color:{tag_col};margin-bottom:4px;'>"
+        f"NIFTY 09:38 REGIME &middot; {html_lib.escape(nb['note'].upper())}</div>"
+        f"<div style='font-size:20px;font-weight:800;color:{title_col};margin-bottom:8px;'>"
+        f"{html_lib.escape(nb['regime'])}</div>"
+        f"<div class='chips' style='line-height:1.9;'>"
+        f"{_vp_chip(b_lbl, b_val, b_tone)}"
+        f"{_vp_chip(y_lbl, y_val, y_tone)}"
+        f"</div></div>"
+    )
+
+
 def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, params=None, top_n=None, chop_removed=None) -> str:
     """
     Render the uniform dark-themed Selloff-Day SHORT Watchlist section (matching BUY layout & alignment).
@@ -10511,11 +10688,11 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
         else ""
     )
     short_hero_html = f"""
-      <div class="hero-card" style="background-color:#111827;border:1px solid #dc2626;border-left:5px solid #ef4444;border-radius:12px;padding:16px 18px;margin-bottom:14px;">
+      <div class="hero-card" style="background-color:#111827;border:1px solid #dc2626;border-left:5px solid #ef4444;border-radius:12px;padding:16px 18px;margin-bottom:14px;page-break-inside:avoid;break-inside:avoid;">
         <div class="hero-tag" style="font-size:11px;letter-spacing:0.08em;font-weight:700;color:#fca5a5;margin-bottom:4px;">#1 SHORT WATCHLIST &middot; WATCHLIST ONLY (NOT AN AUTO DAILY TRADE) &middot; BIG SELLOFF DAYS ONLY</div>
         <div class="hero-title" style="font-size:22px;font-weight:800;color:#ffffff;margin-bottom:10px;">{t1_sym} <span class="sec-badge" style="font-size:12px;font-weight:600;background-color:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:3px 8px;border-radius:6px;vertical-align:middle;">{t1_sec}</span></div>
         <div class="chips" style="line-height:1.9;">
-          {_vp_chip("WATCH &lt; ", f"Rs.{t1_trig:.2f} (big selloff days only)", "bear")}
+          {_vp_chip(f"Lo@{cut_lbl}: ", f"Rs.{t1_trig:.2f} (reference only &mdash; no trigger)", "default")}
           {_vp_chip("Rm&times;logVP: ", f"{t1_rm:.2f}", "accent")}
           {_vp_chip("VolPace: ", f"{t1_vp:.1f}%", "default")}
           {_vp_chip("RoomLeft: ", f"{top1['room_left_pct']:+.2f}%", "good" if float(top1.get('room_left_pct') or 0.0) >= 0.0 else "bear")}
@@ -10586,7 +10763,7 @@ def build_room_susvol_html_section(room_susvol_ranked, total_scanned: int, param
           <thead>
             <tr>
               {_vp_th("#", "left")}{_vp_th("Symbol", "left")}{_vp_th("Sector", "left")}
-              {_vp_th("Rm&times;logVP", "right")}{_vp_th("VolPace%", "right")}{_vp_th("Watch &lt;", "right")}
+              {_vp_th("Rm&times;logVP", "right")}{_vp_th("VolPace%", "right")}{_vp_th(f"Lo@{cut_lbl}", "right")}
               {_vp_th("RoomLeft%", "right")}{_vp_th(f"Max{lb}%", "right")}{_vp_th("Rng%", "right")}
               {_vp_th("SusVol%", "right")}{_vp_th("Chg%", "right")}{_vp_th(f"Entry@{cut_lbl}", "right")}{extra_th}
             </tr>
@@ -10636,7 +10813,7 @@ def format_room_susvol_text_section(room_susvol_ranked, total_scanned: int, para
         else top1.get("lo38_px") or top1["entry_px"]
     )
     lines.append(
-        f"#1 SHORT WATCHLIST: {top1['symbol']} [{top1['sector']}] | WATCH < {t1_trig:.2f} (big selloff days only - NOT auto trade) | "
+        f"#1 SHORT WATCHLIST: {top1['symbol']} [{top1['sector']}] | Lo@{vp['cutoff_time']} {t1_trig:.2f} (reference only - no trigger; big selloff days only) | "
         f"Rm*logVP {t1_rm:.2f} | VP {t1_vp:.1f}% | Room {top1['room_left_pct']:+.2f}% | Max{lb} {top1['max20_pct']:.2f}% | "
         f"Rng {top1['rng_pct']:.2f}% | SusVol {top1['sustained_vol_pct']:.1f}% | Score {top1['score']:.2f} | "
         f"Chg {top1['chg_pct']:+.2f}% | Entry @{vp['cutoff_time']} {top1['entry_px']:.2f}"
@@ -10653,7 +10830,7 @@ def format_room_susvol_text_section(room_susvol_ranked, total_scanned: int, para
         post_part = f" | LTP {r['ltp']:9.2f} ({r['post_ret_pct']:+6.2f}%)" if r.get("_has_post_bars") else ""
         lines.append(
             f"  #{r['rank']:<2} {r['symbol']:<12} {r['sector'][:10]:<10} | Rm*logVP {rm_log_vp:6.2f} | VP {vp_pct:5.1f}% | "
-            f"WATCH < {trig_px:9.2f} | Room {r['room_left_pct']:+6.2f}% | Max{lb} {r['max20_pct']:5.2f}% | "
+            f"Lo@{vp['cutoff_time']} {trig_px:9.2f} | Room {r['room_left_pct']:+6.2f}% | Max{lb} {r['max20_pct']:5.2f}% | "
             f"Rng {r['rng_pct']:5.2f}% | SusVol {r['sustained_vol_pct']:5.1f}% | Chg {r['chg_pct']:+6.2f}% | "
             f"Ent {r['entry_px']:9.2f}{post_part}"
         )
@@ -10700,7 +10877,7 @@ def print_room_susvol_report(room_susvol_ranked, total_scanned: int, snap_label:
     )
     print(
         f"  >>> #1 SHORT WATCHLIST: {top1['symbol']} [{top1['sector']}] | "
-        f"WATCH < {t1_trig:.2f}{live_tag}"
+        f"Lo@{vp['cutoff_time']} {t1_trig:.2f} (reference only - no trigger){live_tag}"
     )
     print(
         f"      Rm*logVP {t1_rm:.2f} | VolPace {t1_vp:.1f}% | RoomLeft {top1['room_left_pct']:+.2f}% | "
@@ -10709,9 +10886,10 @@ def print_room_susvol_report(room_susvol_ranked, total_scanned: int, snap_label:
     )
     print(dash)
     has_post = any(r.get("_has_post_bars") for r in shown)
+    lo_col = f"LO@{vp['cutoff_time']}"
     if has_post:
         print(
-            f"  {'#':<3} {'SYMBOL':<12} {'SECTOR':<11} {'RMLOGVP':>7} {'VP%':>6} {'WATCH <':>9} "
+            f"  {'#':<3} {'SYMBOL':<12} {'SECTOR':<11} {'RMLOGVP':>7} {'VP%':>6} {lo_col:>9} "
             f"{'ROOM%':>7} {'MAX' + str(lb) + '%':>7} {'RNG%':>6} {'SUSV':>6} {'CHG%':>7} "
             f"{'ENTRY':>9} {'LTP':>9} {'POST':>7}"
         )
@@ -10734,7 +10912,7 @@ def print_room_susvol_report(room_susvol_ranked, total_scanned: int, snap_label:
             )
     else:
         print(
-            f"  {'#':<3} {'SYMBOL':<12} {'SECTOR':<11} {'RMLOGVP':>7} {'VP%':>6} {'WATCH <':>9} "
+            f"  {'#':<3} {'SYMBOL':<12} {'SECTOR':<11} {'RMLOGVP':>7} {'VP%':>6} {lo_col:>9} "
             f"{'ROOM%':>7} {'MAX' + str(lb) + '%':>7} {'RNG%':>6} {'SUSV':>6} {'CHG%':>7} "
             f"{'ENTRY':>9} {'OPEN':>9} {'SCORE':>6}"
         )
@@ -10951,6 +11129,9 @@ def print_volpace_range_fuel_report(ranked, total_scanned: int, snap_label: str,
         f"Fuel>{vp['min_range_fuel_pct']:.1f}% ({vp['lookback_days']}d) | Sort: VolPace% DESC"
     )
     print("RULE: Enter ONLY if price breaks above Morning High (BUY >) before 10:30 IST. No break = NO TRADE.")
+    nb_line = _format_nifty_regime_line(nifty_bias)
+    if nb_line:
+        print(nb_line)
     if chop_list:
         print(f"CHOP (removed from both tables - conflicted between VolPace UP & Short Watchlist Top 15): {', '.join(chop_list)}")
     print(sep)
@@ -11086,7 +11267,7 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
         else:
             post_chip = ""
         hero_html = f"""
-        <div class="hero-card" style="background-color:#111827;border:1px solid #2563eb;border-left:5px solid #3b82f6;border-radius:12px;padding:16px 18px;margin-bottom:14px;">
+        <div class="hero-card" style="background-color:#111827;border:1px solid #2563eb;border-left:5px solid #3b82f6;border-radius:12px;padding:16px 18px;margin-bottom:14px;page-break-inside:avoid;break-inside:avoid;">
           <div class="hero-tag" style="font-size:11px;letter-spacing:0.08em;font-weight:700;color:#60a5fa;margin-bottom:4px;">#1 BUY PICK &middot; HIGHEST VOLPACE &middot; WAIT FOR MORNING HIGH BREAK</div>
           <div class="hero-title" style="font-size:22px;font-weight:800;color:#ffffff;margin-bottom:10px;">{top_sym} <span class="sec-badge" style="font-size:12px;font-weight:600;background-color:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:3px 8px;border-radius:6px;vertical-align:middle;">{top_sec}</span></div>
           <div class="chips" style="line-height:1.9;">
@@ -11179,7 +11360,7 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
           <pre style="margin:0;white-space:pre-wrap;font-size:12px;color:#e2e8f0;">{html_lib.escape(backtest_summary['text'])}</pre>
         </div>"""
 
-    nifty_html = ""
+    nifty_html = _format_nifty_regime_html(nifty_bias)
     vp_chop_list = [str(s) for s in (room_susvol_chop or []) if str(s).strip()]
     vp_chop_html = _vp_chop_banner_html(
         vp_chop_list,
@@ -11209,7 +11390,7 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
   .header {{ background-color:#0f172a; background-image:linear-gradient(135deg,#0f172a,#172554); border:1px solid #1e3a8a; border-radius:12px; padding:16px 20px; margin-bottom:16px; }}
   .header h1 {{ margin:0 0 6px; font-size:20px; color:#f8fafc; }}
   .meta {{ font-size:13px; color:#bfdbfe; }}
-  .hero-card {{ background-color:#111827; border:1px solid #2563eb; border-left:5px solid #3b82f6; border-radius:12px; padding:16px 18px; margin-bottom:14px; }}
+  .hero-card {{ background-color:#111827; border:1px solid #2563eb; border-left:5px solid #3b82f6; border-radius:12px; padding:16px 18px; margin-bottom:14px; page-break-inside:avoid; break-inside:avoid; }}
   .hero-card.stand-aside {{ border-color:#64748b; border-left-color:#94a3b8; }}
   .hero-tag {{ font-size:11px; letter-spacing:0.08em; font-weight:700; color:#60a5fa; margin-bottom:4px; }}
   .hero-title {{ font-size:22px; font-weight:800; color:#ffffff; margin-bottom:10px; }}
@@ -11253,26 +11434,31 @@ def build_volpace_range_fuel_html(ranked, total_scanned: int, snap_label: str, b
 </html>"""
 
 
-def send_volpace_telegram(ranked, total_scanned: int, snap_label: str, params=None) -> bool:
+def send_volpace_telegram(ranked, total_scanned: int, snap_label: str, params=None, nifty_bias=None) -> bool:
     vp = dict(_volpace_param_defaults(), **(params or {}))
     bot_tok = (os.environ.get(ENV_TELEGRAM_TOKEN) or "").strip()
     chat_id = (os.environ.get(ENV_TELEGRAM_CHAT_ID) or "").strip()
     if not (bot_tok and chat_id):
         return False
 
+    nb_line = _format_nifty_regime_line(nifty_bias)
     if ranked:
         top1 = ranked[0]
         t1_trig = float(top1.get("buy_trigger_px") if top1.get("buy_trigger_px") is not None else top1.get("hi38_px") or top1["entry_px"])
         lines = [
             f"{vp['cutoff_time']} VolPace + Range Fuel [{snap_label}]",
             f"Scanned {total_scanned} NSE F&O | Qualified: {len(ranked)}",
+        ]
+        if nb_line:
+            lines.append(nb_line)
+        lines.extend([
             "",
             f"#1 BUY PICK: {top1['symbol']} ({top1['sector']})",
             f"BUY > {t1_trig:.2f} (valid till 10:30 IST - else NO TRADE)",
             f"VolPace: {top1['vol_pace_pct']:.1f}% | Fuel Left: {top1['range_fuel_pct']:.1f}%",
             f"Entry @{vp['cutoff_time']}: {top1['entry_px']:.2f} | Gap: {top1['gap_pct']:+.2f}%",
             f"Mv@{vp['c35_time']}: {top1['mv35_pct']:+.2f}% -> Mv@{vp['cutoff_time']}: {top1['mv38_pct']:+.2f}%",
-        ]
+        ])
         if len(ranked) > 1:
             lines.append("")
             lines.append("Other Top Qualifiers:")
@@ -11334,6 +11520,9 @@ def send_volpace_email(ranked, total_scanned: int, snap_label: str, html_doc: st
         f"Rules: |Gap| <= {vp['max_abs_gap_pct']:.2f}%, Close@{vp['c35_time']} > Open & Close@{vp['cutoff_time']} > Open, RangeFuelLeft% > {vp['min_range_fuel_pct']:.1f}% ({vp['lookback_days']}d) | Sort: VolPace% DESC",
         "Trigger Rule: Enter ONLY if price breaks above Morning High (BUY >) before 10:30 IST. No break = NO TRADE.",
     ]
+    nb_line = _format_nifty_regime_line(nifty_bias)
+    if nb_line:
+        lines.append(nb_line)
     vp_chop_list = [str(s) for s in (room_susvol_chop or []) if str(s).strip()]
     if vp_chop_list:
         lines.append(f"CHOP (removed from both tables - conflicted between VolPace UP & Short Watchlist Top 15): {', '.join(vp_chop_list)}")
@@ -11448,6 +11637,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
             )
 
     # Wait until target run time (default 09:38:06 IST) when invoked early during a live weekday session
+    cached_nifty_1m = None
     if should_wait_live:
         holiday_zero_checks = 0
         while True:
@@ -11494,6 +11684,7 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 flush=True,
             )
             return [], []
+        cached_nifty_1m = nifty_chk
         snap_label = f"{target_date_str} {vp['cutoff_time']} IST (live {datetime.now(IST):%H:%M:%S})"
 
     if isinstance(baseline, dict) and isinstance(baseline.get("universe"), dict):
@@ -11556,7 +11747,13 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 continue
 
     ranked, all_rows = rank_volpace_range_fuel_candidates(all_rows)
-    nifty_bias = None
+    nifty_bias = _fetch_nifty_0938_regime(
+        target_d,
+        cutoff_bar_min=eval_cutoff_bar_min,
+        lookback_days=20,
+        cached_nifty_1m=cached_nifty_1m,
+        cutoff_dt=fetch_cutoff_dt,
+    )
 
     # Additive RoomLeft x log(1+VolPace) table (isolated so existing logic can never be affected)
     room_susvol_ranked = None
@@ -11657,12 +11854,12 @@ def run_volpace_range_fuel_scan(args, preloaded_baseline=None):
                 room_susvol_ranked=room_susvol_ranked, room_susvol_chop=room_susvol_chop,
                 nifty_bias=nifty_bias,
             )
-            sent_tg = send_volpace_telegram(ranked, len(all_rows), snap_label, params=vp)
+            sent_tg = send_volpace_telegram(ranked, len(all_rows), snap_label, params=vp, nifty_bias=nifty_bias)
             if (sent_email or sent_tg) and use_cache and is_live_today:
                 merged = (load_alerted_signals(cache_dir, target_date_str) | sig)
                 save_alerted_signals(cache_dir, target_date_str, merged)
         else:
-            send_volpace_telegram(ranked, len(all_rows), snap_label, params=vp)
+            send_volpace_telegram(ranked, len(all_rows), snap_label, params=vp, nifty_bias=nifty_bias)
 
     return ranked, all_rows
 
